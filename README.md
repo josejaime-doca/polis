@@ -29,6 +29,10 @@ trozos de archivos cifrados, al estilo torrent.
   - **Tor activado por defecto**: cada dispositivo publica su propio servicio `.onion` estable; las conexiones
     por internet van solo a direcciones `.onion`, la IP nunca se revela y funciona tras CGNAT/datos móviles.
     En modo Tor no se usan la DHT ni UPnP.
+  - **Descubrimiento global sin servidores**: un tablón de entrada en la DHT pública de BitTorrent donde cada nodo
+    deja su dirección `.onion`; así todos forman una única red y se puede buscar a cualquiera por @usuario.
+    Se puede desactivar.
+  - **Código de contacto** (QR o enlace firmado) para escribir a alguien sin directorio ni organización.
   - Wi-Fi local: descubrimiento automático.
   - Sin Tor (opcional): puntos de encuentro secretos en la DHT pública de BitTorrent (por organización, rotan cada día,
     y por invitación), apertura de puerto UPnP, IPv6 directo y reenvío de trozos a través de nodos intermedios.

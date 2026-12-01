@@ -19,6 +19,7 @@
 | Spam de desconocidos | Los mensajes de quien no es contacto ni comparte organización llegan como solicitud; se puede bloquear. |
 | Ver la contabilidad sin permiso | Clave de finanzas aparte, solo para quien puede ver las cuentas; rota cuando alguien pierde el permiso. |
 | Ver quién se conecta con quién | Las identidades viajan cifradas dentro del canal. El anuncio en la red local usa un identificador aleatorio y se desactiva con Tor. |
+| Encontrarse sin servidores | Tablón de entrada en la DHT pública de BitTorrent (BEP 44) con direcciones .onion firmadas. Quien lo lee nunca ve IPs. |
 | Revelar la IP | Tor activado por defecto: solo conexiones a `.onion`; sin DHT ni UPnP. |
 | Saturar un nodo (spam, inundación) | Prueba de trabajo por transacción (más cara para reservar nombres), límites de ritmo por conexión, vetos temporales, límites de conexiones y de tamaño. |
 | Llenar el disco con datos ajenos | Solo se guardan los trozos de archivos legítimos de tus organizaciones; el resto solo se reenvía. Tamaños y número de trozos se validan. |
@@ -27,6 +28,8 @@
 | Extraer datos por USB | Las releases son compilaciones no depurables. |
 
 ## Límites conocidos
+
+- **Descubrimiento global (activado por defecto, se puede apagar)**: la DHT no funciona por Tor, así que al leer y escribir en el tablón unos pocos nodos de la DHT ven tu IP y que consultas el tablón de Polis. No ven quién eres ni lo que haces. Alguien podría llenar el tablón de basura y dificultar que los nuevos encuentren la red, pero no leer ni falsificar nada. Sin descubrimiento global se conecta solo con invitaciones y códigos de contacto, sin tocar la DHT.
 
 - **Partes aún no poscuánticas** (no afectan a la confidencialidad de lo guardado):
   - Las firmas (Ed25519) garantizan quién escribió cada cosa. Un ordenador cuántico futuro podría falsificar firmas nuevas; habrá que migrar a ML-DSA antes de que exista.
