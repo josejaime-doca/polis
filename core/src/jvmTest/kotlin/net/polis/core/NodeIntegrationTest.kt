@@ -24,7 +24,7 @@ class NodeIntegrationTest {
         } catch (e: Exception) {
             val dump = nodes.joinToString("\n") { (n, node) ->
                 val st = node.state.value
-                "$n: tx=${st.txCount} peers=${st.peers.map { it.handle }} orgs=${st.orgs.values.map { o -> "${o.name} miembros=${o.members.size} mesas=${o.debates.map { d -> d.title + ":" + d.posts.size }} epoch=${o.currentEpoch}" }}"
+                "$n: tx=${st.txCount} peers=${st.peers.map { it.handle }} log=${st.netLog.takeLast(12)} orgs=${st.orgs.values.map { o -> "${o.name} miembros=${o.members.size} mesas=${o.debates.map { d -> d.title + ":" + d.posts.size }} epoch=${o.currentEpoch}" }}"
             }
             throw AssertionError("Tiempo agotado esperando: $what\n$dump", e)
         }

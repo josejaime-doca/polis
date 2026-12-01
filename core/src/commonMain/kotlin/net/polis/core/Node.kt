@@ -41,6 +41,8 @@ data class NodeState(
     val internetStatus: String = "",
     val txCount: Int = 0,
     val chunkVersion: Int = 0,
+    /** Últimos sucesos de red (conexiones, cierres, vetos), sin contenido de mensajes. */
+    val netLog: List<String> = emptyList(),
 ) {
     val me: String? get() = identity?.signPub
 }
@@ -106,6 +108,12 @@ class PolisNode(
 
     private val _state = MutableStateFlow(NodeState())
     val state: StateFlow<NodeState> = _state.asStateFlow()
+
+    private fun log(event: String) {
+        val t = (nowMillis() / 1000) % 86_400
+        val line = "${t / 3600}:${(t / 60 % 60).toString().padStart(2, '0')}:${(t % 60).toString().padStart(2, '0')} $event"
+        _state.update { it.copy(netLog = (it.netLog + line).takeLast(40)) }
+    }
 
     // ------------------------------------------------------------------ arranque
 
@@ -601,7 +609,8 @@ class PolisNode(
         val me = identity ?: run { conn.close(); return }
         val ch = try {
             handshakes.withPermit { withTimeout(60_000) { SecureChannel.handshake(conn, me, initiator) } }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            log("handshake fallido con ${conn.remote}: ${e.message}")
             conn.close(); return
         }
         if (isBanned(banKey(ch.remote.host, ch.peerId))) { ch.close(); return }
@@ -618,6 +627,7 @@ class PolisNode(
             } else false
         }
         if (!keep) { ch.close(); return }
+        log("conectado con ${shortId(ch.peerId)} (${ch.remote}${if (initiator) ", saliente" else ", entrante"})")
         if (initiator) {
             mutex.withLock { if (knownAddresses.add(ch.remote.toString())) storage.savePeers(knownAddresses.toList()) }
         }
@@ -632,13 +642,15 @@ class PolisNode(
                     val msg = ch.receive() ?: break
                     // Sin limitador el canal ya se está cerrando: no es motivo de veto.
                     val ok = channelsLock.withLock { limiters[ch]?.first?.tryTake() ?: true }
-                    if (!ok) { ban(ch); break }
+                    if (!ok) { ban(ch, "demasiados mensajes"); break }
                     launch { runCatching { onMessage(ch, msg) } }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            log("error en canal con ${shortId(ch.peerId)}: ${e.message}")
         } finally {
             ch.close()
+            log("desconectado de ${shortId(ch.peerId)}")
             channelsLock.withLock {
                 if (channels[ch.peerId] === ch) channels.remove(ch.peerId)
                 limiters.remove(ch)
@@ -649,7 +661,8 @@ class PolisNode(
     }
 
     /** Veta temporalmente la dirección de un nodo que abusa (inunda o envía datos no válidos). */
-    private suspend fun ban(ch: SecureChannel) {
+    private suspend fun ban(ch: SecureChannel, reason: String) {
+        log("vetado ${shortId(ch.peerId)} 10 min: $reason")
         channelsLock.withLock { banned[banKey(ch.remote.host, ch.peerId)] = nowMillis() + BAN_MS }
         ch.close()
     }
@@ -743,7 +756,7 @@ class PolisNode(
         }
         // Quien envía basura o inunda con transacciones queda vetado un tiempo.
         val withinLimit = added.isEmpty() || channelsLock.withLock { limiters[from]?.second?.tryTake(added.size.toDouble()) ?: true }
-        if (invalid > 5 || !withinLimit) { ban(from); return }
+        if (invalid > 5 || !withinLimit) { ban(from, if (invalid > 5) "$invalid transacciones no válidas" else "demasiadas transacciones"); return }
         if (missing.isNotEmpty()) from.send(Wire.GetTx(missing.take(200)))
         if (added.isNotEmpty()) {
             recompute()

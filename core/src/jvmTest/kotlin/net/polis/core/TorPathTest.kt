@@ -76,7 +76,11 @@ class TorPathTest {
                 // Solo dejamos la .onion para obligar a pasar por el proxy.
                 b.acceptInvite(invite.copy(peers = listOf("nodoa.onion:${Addresses.ONION_PORT}")).encode(), "hola")
                 val bId = b.state.value.me!!
-                while (a.state.value.orgs[orgId]!!.pendingJoins.none { it.identity == bId }) delay(100)
+                try {
+                    withTimeout(60_000) { while (a.state.value.orgs[orgId]!!.pendingJoins.none { it.identity == bId }) delay(100) }
+                } catch (e: Exception) {
+                    throw AssertionError("A no recibe la solicitud.\nA: tx=${a.state.value.txCount} ${a.state.value.netLog}\nB: tx=${b.state.value.txCount} ${b.state.value.netLog}", e)
+                }
                 assertEquals(1, b.state.value.peers.size)
                 assertTrue(b.state.value.peers.single().address.startsWith("127.0.0.1"))
                 // En modo Tor no se permite conectar a una IP pública (revelaría la propia).
