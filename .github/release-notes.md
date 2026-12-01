@@ -1,0 +1,14 @@
+Versión de pruebas de Polis. Firmada con una clave de pruebas: las siguientes versiones de prueba se instalan encima sin perder la identidad.
+
+**Instalar:** descarga el `.apk` en el móvil y ábrelo (Android pedirá permitir instalar desde esta fuente). Requiere Android 8.0 o superior.
+
+**Probar con dos móviles en la misma Wi-Fi:**
+1. Crea un @usuario en cada móvil.
+2. En el primero: *Crear organización*. Luego entra en ella → pestaña *Invitar* → *Copiar* o *Compartir*.
+3. En el segundo: *Unirme* → pega el código → *Enviar solicitud*.
+4. En el primero: pestaña *Solicitudes* → admite con un cargo.
+5. Abre una mesa de debate y escribe o adjunta archivos desde ambos móviles.
+
+La pestaña *Red* muestra los nodos conectados. Si no se encuentran solos, añade a mano la dirección `ip:puerto` que aparece en *Mis direcciones* del otro móvil.
+
+Fase 1: solo red local (o direcciones IPv6 o con puerto abierto), y sincroniza con la app abierta.

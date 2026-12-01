@@ -40,8 +40,18 @@ android {
         applicationId = "net.polis.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (findProperty("polis.versionCode") as String?)?.toInt() ?: 1
+        versionName = (findProperty("polis.versionName") as String?) ?: "0.1.0"
+    }
+    // Clave de PRUEBAS fija (no apta para publicar en tiendas): permite actualizar
+    // la app sin desinstalar y sin perder la identidad.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     packaging {
         resources {
