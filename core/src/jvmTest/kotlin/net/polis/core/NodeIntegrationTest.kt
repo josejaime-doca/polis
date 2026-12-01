@@ -16,11 +16,17 @@ import kotlin.test.assertTrue
 /** Dos nodos reales conectados por TCP en local, sin ningún servidor. */
 class NodeIntegrationTest {
 
+    private var nodes: List<Pair<String, PolisNode>> = emptyList()
+
     private suspend fun waitFor(what: String, cond: () -> Boolean) {
         try {
             withTimeout(60_000) { while (!cond()) delay(100) }
         } catch (e: Exception) {
-            throw AssertionError("Tiempo agotado esperando: $what", e)
+            val dump = nodes.joinToString("\n") { (n, node) ->
+                val st = node.state.value
+                "$n: tx=${st.txCount} peers=${st.peers.map { it.handle }} orgs=${st.orgs.values.map { o -> "${o.name} miembros=${o.members.size} mesas=${o.debates.map { d -> d.title + ":" + d.posts.size }} epoch=${o.currentEpoch}" }}"
+            }
+            throw AssertionError("Tiempo agotado esperando: $what\n$dump", e)
         }
     }
 
@@ -32,6 +38,7 @@ class NodeIntegrationTest {
         val a = PolisNode(MemoryStorage(), TcpTransport(47571), null, scope)
         val b = PolisNode(MemoryStorage(), TcpTransport(47572), null, scope)
         val c = PolisNode(MemoryStorage(), TcpTransport(47573), null, scope)
+        nodes = listOf("A" to a, "B" to b, "C" to c)
         try {
             listOf(a, b, c).forEach { it.start() }
             waitFor("arranque") { a.state.value.ready && b.state.value.ready && c.state.value.ready }
