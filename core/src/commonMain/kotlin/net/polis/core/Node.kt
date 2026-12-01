@@ -800,8 +800,15 @@ class PolisNode(
     private suspend fun maintain() {
         if (!maintaining.tryLock()) return
         try {
-            val my = identity?.signPub ?: return
+            val me = identity ?: return
+            val my = me.signPub
             val now = nowMillis()
+            // Si mi @usuario no está en el registro (datos de una versión anterior o copia restaurada), se vuelve a publicar.
+            if (my !in state.value.registry.users && attempt("user")) {
+                runCatching {
+                    publish(KeyPair(me.signPriv.unb64(), me.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(me.handle, me.boxPub)))
+                }
+            }
             for (org in state.value.orgs.values) {
                 if (!org.isMember(my)) continue
                 runCatching {
