@@ -38,3 +38,9 @@ object SealedBox {
     private fun deriveKey(shared: ByteArray, ephPub: ByteArray, recipientPub: ByteArray) =
         Crypto.hkdf(shared, ephPub + recipientPub, INFO, 32)
 }
+
+/** Clave pública X25519 correspondiente a una privada (para validar claves recibidas). */
+fun x25519PublicOf(privateKey: ByteArray): ByteArray {
+    val base = ByteArray(32).also { it[0] = 9 }
+    return Crypto.x25519(privateKey, base)
+}

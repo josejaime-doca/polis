@@ -43,9 +43,12 @@ interface Transport {
     fun stop()
 }
 
-/** Descubrimiento de otros nodos en la red local. */
+/**
+ * Descubrimiento de otros nodos en la red local. Se anuncia con un identificador aleatorio
+ * de sesión (no con la identidad) y solo cuando [announce] lo permite (no en modo Tor).
+ */
 interface Discovery {
-    suspend fun run(selfId: String, port: Int, onPeer: (PeerAddress, String) -> Unit)
+    suspend fun run(port: Int, announce: () -> Boolean, onPeer: (PeerAddress) -> Unit)
     fun stop()
 }
 
@@ -117,16 +120,21 @@ sealed class Wire {
 }
 
 @Serializable
-internal data class Hello(val v: Int, val sign: String, val eph: String, val rnd: String)
+internal data class Hello(val v: Int, val eph: String, val rnd: String)
+
+@Serializable
+internal data class Auth(val sign: String, val sig: String)
 
 /**
- * Canal cifrado y autenticado entre dos nodos.
+ * Canal cifrado y autenticado entre dos nodos (protocolo v2).
  *
- * Handshake: cada lado envía una clave efímera X25519; con el secreto compartido y el
- * hash de la transcripción se derivan dos claves (una por sentido) con HKDF. Después
- * cada lado firma la transcripción con su clave de identidad Ed25519, dentro del canal
- * ya cifrado. Las tramas siguientes usan ChaCha20-Poly1305 con contador como nonce,
- * lo que impide reordenarlas o repetirlas.
+ * 1. Cada lado envía solo una clave efímera X25519 (nada que identifique a la persona).
+ * 2. Con el secreto compartido y el hash de la transcripción se derivan dos claves (una por
+ *    sentido) con HKDF.
+ * 3. Ya dentro del canal cifrado, cada lado envía su clave de identidad y una firma Ed25519
+ *    de la transcripción: quien observa la red no ve quién se conecta con quién.
+ * 4. Las tramas usan ChaCha20-Poly1305 con contador como nonce: no se pueden reordenar,
+ *    repetir ni modificar.
  */
 class SecureChannel private constructor(
     private val conn: Connection,
@@ -134,8 +142,8 @@ class SecureChannel private constructor(
     private val recvKey: ByteArray,
     val peerId: String,
 ) {
-    private var sendCounter = 0L
-    private var recvCounter = 0L
+    private var sendCounter = 1L
+    private var recvCounter = 1L
     private val sendLock = Mutex()
     val remote: PeerAddress get() = conn.remote
 
@@ -148,13 +156,14 @@ class SecureChannel private constructor(
         val frame = conn.receive() ?: return null
         val plain = Crypto.aeadDecrypt(recvKey, nonce(recvCounter++), frame, ByteArray(0))
             ?: throw SecurityException("Trama manipulada")
-        return Wire.decode(plain)
+        return Wire.decode(plain) ?: throw SecurityException("Mensaje no válido")
     }
 
     fun close() = conn.close()
 
     companion object {
-        private val INFO = "polis-channel-v1".utf8()
+        const val PROTOCOL = 2
+        private val INFO = "polis-channel-v2".utf8()
 
         private fun nonce(counter: Long): ByteArray {
             val n = ByteArray(12)
@@ -164,18 +173,20 @@ class SecureChannel private constructor(
 
         suspend fun handshake(conn: Connection, me: Identity, initiator: Boolean): SecureChannel {
             val eph = Crypto.x25519KeyPair()
-            val myHello = PolisJson.encodeToString(Hello.serializer(), Hello(1, me.signPub, eph.public.b64(), Crypto.randomBytes(16).b64())).utf8()
+            val myHello = encodeJson(Hello.serializer(), Hello(PROTOCOL, eph.public.b64(), Crypto.randomBytes(16).b64())).utf8()
             conn.send(myHello)
             val theirHelloBytes = conn.receive() ?: throw SecurityException("Conexión cerrada")
-            val theirHello = PolisJson.decodeFromString(Hello.serializer(), theirHelloBytes.decodeToString())
-            if (theirHello.v != 1) throw SecurityException("Versión no soportada")
-            if (theirHello.sign == me.signPub) throw SecurityException("Conexión consigo mismo")
-            val theirEph = theirHello.eph.unb64()
-            if (theirEph.size != 32) throw SecurityException("Clave efímera inválida")
+            if (theirHelloBytes.size > 512) throw SecurityException("Saludo demasiado largo")
+            val theirHello = decodeOrNull(Hello.serializer(), theirHelloBytes.decodeToString()) ?: throw SecurityException("Saludo no válido")
+            if (theirHello.v != PROTOCOL) throw SecurityException("Versión de protocolo incompatible")
+            val theirEph = runCatching { theirHello.eph.unb64() }.getOrNull()
+            if (theirEph == null || theirEph.size != 32) throw SecurityException("Clave efímera inválida")
 
             val transcript = if (initiator) myHello + theirHelloBytes else theirHelloBytes + myHello
             val th = Crypto.sha256(transcript)
-            val okm = Crypto.hkdf(Crypto.x25519(eph.private, theirEph), th, INFO, 64)
+            val shared = Crypto.x25519(eph.private, theirEph)
+            if (shared.all { it == 0.toByte() }) throw SecurityException("Clave efímera débil")
+            val okm = Crypto.hkdf(shared, th, INFO, 64)
             val k1 = okm.copyOfRange(0, 32)
             val k2 = okm.copyOfRange(32, 64)
             val sendKey = if (initiator) k1 else k2
@@ -183,18 +194,18 @@ class SecureChannel private constructor(
 
             val myRole = if (initiator) "I" else "R"
             val theirRole = if (initiator) "R" else "I"
-            val mySig = me.sign("polis-auth|$myRole|".utf8() + th)
-            conn.send(Crypto.aeadEncrypt(sendKey, nonce(0), mySig.utf8(), ByteArray(0)))
-            val theirSigFrame = conn.receive() ?: throw SecurityException("Conexión cerrada")
-            val theirSig = Crypto.aeadDecrypt(recvKey, nonce(0), theirSigFrame, ByteArray(0))
+            val myAuth = Auth(me.signPub, me.sign("polis-auth|$myRole|".utf8() + th))
+            conn.send(Crypto.aeadEncrypt(sendKey, nonce(0), encodeJson(Auth.serializer(), myAuth).utf8(), ByteArray(0)))
+            val theirAuthFrame = conn.receive() ?: throw SecurityException("Conexión cerrada")
+            val theirAuthBytes = Crypto.aeadDecrypt(recvKey, nonce(0), theirAuthFrame, ByteArray(0))
                 ?: throw SecurityException("Autenticación fallida")
-            val ok = Crypto.ed25519Verify(theirHello.sign.unb64(), "polis-auth|$theirRole|".utf8() + th, theirSig.decodeToString().unb64())
+            val theirAuth = decodeOrNull(Auth.serializer(), theirAuthBytes.decodeToString()) ?: throw SecurityException("Autenticación no válida")
+            if (theirAuth.sign == me.signPub) throw SecurityException("Conexión consigo mismo")
+            val ok = runCatching {
+                Crypto.ed25519Verify(theirAuth.sign.unb64(), "polis-auth|$theirRole|".utf8() + th, theirAuth.sig.unb64())
+            }.getOrDefault(false)
             if (!ok) throw SecurityException("Firma de identidad inválida")
-
-            return SecureChannel(conn, sendKey, recvKey, theirHello.sign).also {
-                it.sendCounter = 1
-                it.recvCounter = 1
-            }
+            return SecureChannel(conn, sendKey, recvKey, theirAuth.sign)
         }
     }
 }

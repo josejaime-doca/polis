@@ -14,8 +14,9 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 
 /**
- * Descubrimiento en la red local: cada nodo anuncia por broadcast UDP su identidad y
- * su puerto TCP. No revela nada más; la autenticación ocurre después en el handshake.
+ * Descubrimiento en la red local: cada nodo anuncia por broadcast UDP un identificador
+ * aleatorio de sesión y su puerto TCP. No revela la identidad: la autenticación ocurre después,
+ * cifrada, en el handshake.
  */
 class UdpDiscovery(private val port: Int = DEFAULT_PORT) : Discovery {
     companion object {
@@ -26,9 +27,11 @@ class UdpDiscovery(private val port: Int = DEFAULT_PORT) : Discovery {
     @Serializable
     private data class Announce(val polis: Int, val id: String, val port: Int)
 
+    private val session = Crypto.randomBytes(8).hex()
+
     @Volatile private var socket: DatagramSocket? = null
 
-    override suspend fun run(selfId: String, port: Int, onPeer: (PeerAddress, String) -> Unit) = coroutineScope {
+    override suspend fun run(port: Int, announce: () -> Boolean, onPeer: (PeerAddress) -> Unit) = coroutineScope {
         val s = withContext(Dispatchers.IO) {
             DatagramSocket(null).apply {
                 reuseAddress = true
@@ -37,10 +40,10 @@ class UdpDiscovery(private val port: Int = DEFAULT_PORT) : Discovery {
             }
         }
         socket = s
-        val payload = PolisJson.encodeToString(Announce.serializer(), Announce(1, selfId, port)).encodeToByteArray()
+        val payload = encodeJson(Announce.serializer(), Announce(2, session, port)).encodeToByteArray()
         launch(Dispatchers.IO) {
             while (isActive && !s.isClosed) {
-                for (target in broadcastAddresses()) {
+                if (announce()) for (target in broadcastAddresses()) {
                     runCatching { s.send(DatagramPacket(payload, payload.size, target, this@UdpDiscovery.port)) }
                 }
                 delay(INTERVAL_MS)
@@ -51,11 +54,12 @@ class UdpDiscovery(private val port: Int = DEFAULT_PORT) : Discovery {
             while (isActive && !s.isClosed) {
                 val packet = DatagramPacket(buf, buf.size)
                 if (runCatching { s.receive(packet) }.isFailure) break
-                val a = runCatching {
-                    PolisJson.decodeFromString(Announce.serializer(), packet.data.decodeToString(0, packet.length))
-                }.getOrNull() ?: continue
-                if (a.polis != 1 || a.id == selfId || a.port !in 1..65535) continue
-                onPeer(PeerAddress(packet.address.hostAddress ?: continue, a.port), a.id)
+                val a = decodeOrNull(Announce.serializer(), packet.data.decodeToString(0, packet.length)) ?: continue
+                if (a.polis != 2 || a.id == session || a.port !in 1..65535) continue
+                val host = packet.address.hostAddress ?: continue
+                // Solo direcciones de la red local: un anuncio no puede hacernos conectar fuera.
+                if (!Addresses.isLocal(host)) continue
+                onPeer(PeerAddress(host, a.port))
             }
         }
     }

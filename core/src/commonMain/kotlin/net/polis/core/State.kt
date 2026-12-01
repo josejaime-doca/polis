@@ -2,9 +2,9 @@ package net.polis.core
 
 // ---------- Vistas calculadas a partir del tangle ----------
 
-data class UserView(val signPub: String, val handle: String, val boxPub: String)
+data class UserView(val signPub: String, val handle: String, val boxPub: String, val display: String)
 
-data class OrgSummary(val orgId: String, val name: String, val orgBoxPub: String, val txId: String)
+data class OrgSummary(val orgId: String, val name: String, val orgBoxPub: String, val txId: String, val keyCommit: String, val display: String)
 
 data class MemberView(
     val identity: String,
@@ -53,12 +53,16 @@ data class PollView(
     val eligible: List<String>,
     /** Voto nominal: identidad -> opciones elegidas. */
     val votes: Map<String, List<Int>>,
-    /** Voto secreto: imágenes de clave ya usadas (una por votante, anónimas). */
-    val keyImages: Set<String>,
+    /** Voto secreto: imagen de clave -> opciones (anónimo). */
+    val ballots: Map<String, List<Int>>,
     val tallies: List<Int>,
+    /** Papeletas fijadas en el cierre (null si aún no se ha cerrado con recuento). */
+    val counted: Set<String>? = null,
 ) {
     fun isOpen(now: Long) = !closedManually && now <= closesAt
-    val turnout: Int get() = if (secret) keyImages.size else votes.size
+    val keyImages: Set<String> get() = ballots.keys
+    val turnout: Int get() = counted?.size ?: if (secret) ballots.size else votes.size
+    val finalized: Boolean get() = counted != null
 }
 
 data class LedgerEntryView(
@@ -92,6 +96,13 @@ data class OrgView(
     val voteKeys: Map<String, String> = emptyMap(),
     /** epoch de finanzas -> miembros que han recibido esa clave. */
     val financeAccess: Map<Int, Set<String>> = emptyMap(),
+    /** Claves comprobadas contra sus compromisos (las únicas que se usan para cifrar). */
+    val validKeys: Map<Int, List<String>> = emptyMap(),
+    val validFinanceKeys: Map<Int, List<String>> = emptyMap(),
+    /** Clave privada de la organización comprobada contra su clave pública, o vacío. */
+    val validOrgBoxPriv: String = "",
+    /** Trozos de archivos legítimos de esta organización (los únicos que se descargan y guardan). */
+    val wantedChunks: Set<String> = emptySet(),
 ) {
     companion object {
         const val DEFAULT_COLOR = "#37474F"
@@ -107,68 +118,89 @@ data class OrgView(
     fun rankOf(identity: String): Int = if (isAdmin(identity)) Int.MAX_VALUE else roleOf(identity)?.rank ?: 0
     val financeEpoch: Int? get() = financeAccess.keys.maxOrNull()
     fun financeReaders(): Set<String> = members.keys.filter { can(it, Perm.VIEW_ACCOUNTS) }.toSet()
+    fun voteCensus(minRank: Int): Set<String> = members.keys.filter { can(it, Perm.VOTE) && rankOf(it) >= minRank }.toSet()
 }
 
 data class Registry(
     val users: Map<String, UserView>,
-    val handles: Map<String, String>,
+    /** nombre -> identidades que lo han registrado (normalmente una). */
+    val handles: Map<String, List<String>>,
     val orgs: Map<String, OrgSummary>,
-    val orgNames: Map<String, String>,
+    val orgNames: Map<String, List<String>>,
 ) {
-    fun handleOf(signPub: String): String = users[signPub]?.handle ?: "anon-${shortId(signPub)}"
+    fun handleOf(signPub: String): String = users[signPub]?.display ?: "anon-${shortId(signPub)}"
 }
 
 /**
  * Recorre el tangle en orden determinista y calcula el registro global de nombres
  * y el estado de las organizaciones que este dispositivo puede descifrar.
  * Todas las reglas de permisos se aplican aquí: una acción sin permiso se ignora.
+ *
+ * Nada de lo que llega por la red se da por bueno: el orden y la fecha de las transacciones
+ * los fija su autor, así que ninguna regla de seguridad depende de "quién llegó primero".
  */
 object StateBuilder {
     private val COLOR = Regex("^#[0-9A-Fa-f]{6}$")
+    private const val MAX_ROLES = 50
+    private const val MAX_ATTACHMENTS = 5
 
     fun registry(ordered: List<Pair<String, Tx>>): Registry {
         val users = LinkedHashMap<String, UserView>()
-        val handles = HashMap<String, String>()
+        val handles = LinkedHashMap<String, MutableList<String>>()
         val orgs = LinkedHashMap<String, OrgSummary>()
-        val orgNames = HashMap<String, String>()
+        val orgNames = LinkedHashMap<String, MutableList<String>>()
         for ((id, tx) in ordered) {
             when (tx.kind) {
                 TxKind.USER -> {
-                    val body = decode(RegisterUser.serializer(), tx.body) ?: continue
+                    val body = decodeOrNull(RegisterUser.serializer(), tx.body) ?: continue
                     val h = Names.normalizeHandle(body.handle)
-                    // Primer registro gana; una identidad solo tiene un @usuario.
-                    if (!Names.isValidHandle(h) || h in handles || tx.author in users) continue
-                    users[tx.author] = UserView(tx.author, h, body.boxPub)
-                    handles[h] = tx.author
+                    // Una identidad solo registra un @usuario (lo firma con su propia clave).
+                    if (!Names.isValidHandle(h) || tx.author in users) continue
+                    if (runCatching { body.boxPub.unb64().size }.getOrNull() != 32) continue
+                    users[tx.author] = UserView(tx.author, h, body.boxPub, h)
+                    handles.getOrPut(h) { ArrayList() } += tx.author
                 }
                 TxKind.ORG -> {
-                    val body = decode(CreateOrg.serializer(), tx.body) ?: continue
+                    val body = decodeOrNull(CreateOrg.serializer(), tx.body) ?: continue
                     val n = Names.normalizeOrg(body.name)
-                    if (!Names.isValidOrg(n) || n in orgNames || body.orgId in orgs) continue
-                    if (body.orgId.length != 32) continue
-                    orgs[body.orgId] = OrgSummary(body.orgId, n, body.orgBoxPub, id)
-                    orgNames[n] = body.orgId
+                    if (!Names.isValidOrg(n) || body.orgId in orgs) continue
+                    if (body.orgId != CreateOrg.deriveId(tx.author, body.orgBoxPub, body.salt)) continue
+                    if (runCatching { body.orgBoxPub.unb64().size }.getOrNull() != 32 || body.keyCommit.length != 64) continue
+                    orgs[body.orgId] = OrgSummary(body.orgId, n, body.orgBoxPub, id, body.keyCommit, n)
+                    orgNames.getOrPut(n) { ArrayList() } += body.orgId
                 }
             }
         }
+        // Nombres repetidos: nadie "gana"; todos se muestran con su huella para distinguirlos.
+        for ((h, keys) in handles) if (keys.size > 1) keys.forEach { k -> users[k] = users[k]!!.copy(display = "$h·${shortId(k).take(4)}") }
+        for ((n, ids) in orgNames) if (ids.size > 1) ids.forEach { id -> orgs[id] = orgs[id]!!.copy(display = "$n·${id.take(4)}") }
         return Registry(users, handles, orgs, orgNames)
     }
 
-    /** Extrae de los repartos de claves todo lo que este usuario puede abrir. */
-    fun collectKeys(ordered: List<Pair<String, Tx>>, me: Identity): Map<String, OrgKeys> {
+    /**
+     * Claves candidatas recibidas en repartos. Pueden ser falsas (cualquiera puede sellar una caja
+     * para cualquiera): [org] solo usa las que coinciden con un compromiso legítimo.
+     */
+    fun collectKeys(ordered: List<Pair<String, Tx>>, me: Identity, registry: Registry): Map<String, OrgKeys> {
         val result = HashMap<String, OrgKeys>(me.orgKeys)
         val box = me.boxKeyPair
         for ((_, tx) in ordered) {
             if (tx.kind != TxKind.GRANT) continue
-            val g = decode(KeyGrant.serializer(), tx.body) ?: continue
-            for (b in g.boxes) {
-                val raw = runCatching { SealedBox.open(box, b.unb64()) }.getOrNull() ?: continue
-                val km = decode(KeyMaterial.serializer(), raw.decodeToString()) ?: continue
-                if (km.orgId != g.orgId || km.scope != g.scope) continue
-                val k = if (km.scope == GrantScope.FINANCE) OrgKeys("", "", emptyMap(), km.keys)
-                else OrgKeys(km.orgBoxPriv, km.orgBoxPub, km.keys)
-                result[g.orgId] = result[g.orgId]?.merge(k) ?: k
-            }
+            val g = decodeOrNull(KeyGrant.serializer(), tx.body) ?: continue
+            // Como mucho una caja por reparto y un número acotado de claves por caja.
+            val km = g.boxes.take(500).firstNotNullOfOrNull { b ->
+                runCatching { SealedBox.open(box, b.unb64()) }.getOrNull()
+                    ?.let { decodeOrNull(KeyMaterial.serializer(), it.decodeToString()) }
+            } ?: continue
+            if (km.orgId != g.orgId || km.scope != g.scope) continue
+            if (km.keys.size > 256 || km.keys.values.any { it.size > 4 }) continue
+            // La clave privada de la organización se comprueba ya contra la pública registrada.
+            val orgBoxPub = registry.orgs[g.orgId]?.orgBoxPub
+            val privOk = km.orgBoxPriv.isNotBlank() && orgBoxPub != null &&
+                runCatching { x25519PublicOf(km.orgBoxPriv.unb64()).b64() == orgBoxPub }.getOrDefault(false)
+            val k = if (km.scope == GrantScope.FINANCE) OrgKeys("", "", emptyMap(), km.keys)
+            else OrgKeys(if (privOk) km.orgBoxPriv else "", if (privOk) km.orgBoxPub else "", km.keys)
+            result[g.orgId] = result[g.orgId]?.merge(k) ?: k
         }
         return result
     }
@@ -177,10 +209,57 @@ object StateBuilder {
         choices.isNotEmpty() && choices.size <= poll.maxChoices && choices.toSet().size == choices.size &&
             choices.all { it in poll.options.indices }
 
+    /** Un archivo es válido si su tamaño y su número de trozos son coherentes y están dentro del límite. */
+    fun validFile(f: FileRef, available: Collection<String>): Boolean {
+        if (f.name.length > 200 || f.mime.length > 100 || f.sha256.length != 64) return false
+        if (f.size < 0 || f.size > Chunks.kindOf(f.mime).maxBytes) return false
+        val expected = maxOf(1L, (f.size + Chunks.CHUNK_SIZE - 1) / Chunks.CHUNK_SIZE)
+        if (f.chunks.size.toLong() != expected) return false
+        if (runCatching { f.key.unb64().size }.getOrNull() != 32) return false
+        return f.chunks.all { it in available }
+    }
+
+    private fun maxChunks(files: Int) = files * ((Chunks.Kind.VIDEO.maxBytes / Chunks.CHUNK_SIZE).toInt() + 1)
+
+    private class Commits(val org: Map<Int, Set<String>>, val finance: Map<Int, Set<String>>)
+
+    /**
+     * Calcula el estado de una organización. Las claves solo se aceptan si su hash coincide con
+     * un compromiso: el del registro (epoch 0) o uno publicado por quien tenía permiso para rotar.
+     * Como los compromisos nuevos viajan cifrados con claves anteriores, se itera hasta que no
+     * aparecen más.
+     */
     fun org(ordered: List<Pair<String, Tx>>, registry: Registry, orgId: String, keys: OrgKeys?): OrgView? {
         val summary = registry.orgs[orgId] ?: return null
-        val founderTx = ordered.firstOrNull { it.first == summary.txId }?.second ?: return null
+        var commits = Commits(mapOf(0 to setOf(summary.keyCommit)), emptyMap())
+        repeat(32) {
+            val (view, found) = foldOnce(ordered, registry, summary, keys, commits)
+            if (found.org == commits.org && found.finance == commits.finance) return view
+            commits = found
+        }
+        return null
+    }
+
+    private fun foldOnce(
+        ordered: List<Pair<String, Tx>>, registry: Registry, summary: OrgSummary, keys: OrgKeys?, commits: Commits,
+    ): Pair<OrgView?, Commits> {
+        val orgId = summary.orgId
+        val founderTx = ordered.firstOrNull { it.first == summary.txId }?.second ?: return null to commits
         val founderPseudonym = founderTx.author
+
+        fun accepted(candidates: Map<Int, List<String>>?, valid: Map<Int, Set<String>>) =
+            candidates.orEmpty().mapNotNull { (e, ks) ->
+                val ok = ks.filter { k -> runCatching { keyCommit(k) }.getOrNull() in valid[e].orEmpty() }
+                if (ok.isEmpty()) null else e to ok
+            }.toMap()
+
+        val validKeys = accepted(keys?.keys, commits.org)
+        val validFinance = accepted(keys?.financeKeys, commits.finance)
+        val validBoxPriv = keys?.orgBoxPriv?.takeIf { p ->
+            p.isNotBlank() && runCatching { x25519PublicOf(p.unb64()).b64() == summary.orgBoxPub }.getOrDefault(false)
+        } ?: ""
+        val epochKeys = validKeys.mapValues { (_, l) -> l.map { it.unb64() } }
+        val financeKeys = validFinance.mapValues { (_, l) -> l.map { it.unb64() } }
 
         var description = ""
         var founder: String? = null
@@ -195,19 +274,20 @@ object StateBuilder {
         val ledger = LinkedHashMap<String, LedgerEntryView>()
         val voteKeys = LinkedHashMap<String, String>()
         val financeAccess = HashMap<Int, MutableSet<String>>()
-        val epochKeys = keys?.keys.orEmpty().mapValues { (_, l) -> l.map { it.unb64() } }
-        val financeKeys = keys?.financeKeys.orEmpty().mapValues { (_, l) -> l.map { it.unb64() } }
+        val orgCommits = commits.org.mapValues { it.value.toMutableSet() }.toMutableMap()
+        val finCommits = commits.finance.mapValues { it.value.toMutableSet() }.toMutableMap()
+        val wanted = HashSet<String>()
 
         fun view() = OrgView(
-            orgId, summary.name, summary.orgBoxPub, description, founder, roles, members,
-            debates.values.toList(), joins.values.toList(), keys?.currentEpoch ?: 0,
+            orgId, summary.display, summary.orgBoxPub, description, founder, roles, members,
+            debates.values.toList(), joins.values.toList(), validKeys.keys.maxOrNull() ?: 0,
             color, logo, polls.values.toList(), ledger.values.toList(), voteKeys,
-            financeAccess.mapValues { it.value.toSet() },
+            financeAccess.mapValues { it.value.toSet() }, validKeys, validFinance, validBoxPriv, wanted,
         )
 
         fun openOrgMsg(tx: Tx): Pair<OrgMsg, ByteArray>? {
-            val msg = decode(OrgMsg.serializer(), tx.body) ?: return null
-            if (msg.orgId != orgId) return null
+            val msg = decodeOrNull(OrgMsg.serializer(), tx.body) ?: return null
+            if (msg.orgId != orgId || msg.chunks.size > maxChunks(MAX_ATTACHMENTS)) return null
             val ct = runCatching { msg.ct.unb64() }.getOrNull() ?: return null
             val plain = epochKeys[msg.epoch].orEmpty().firstNotNullOfOrNull { SecretBox.open(it, ct, orgId.utf8()) } ?: return null
             return msg to plain
@@ -216,37 +296,37 @@ object StateBuilder {
         for ((id, tx) in ordered) {
             when (tx.kind) {
                 TxKind.JOIN -> {
-                    if (keys == null || keys.orgBoxPriv.isBlank()) continue
-                    val jr = decode(JoinRequest.serializer(), tx.body) ?: continue
+                    if (validBoxPriv.isBlank()) continue
+                    val jr = decodeOrNull(JoinRequest.serializer(), tx.body) ?: continue
                     if (jr.orgId != orgId) continue
-                    val orgBox = KeyPair(keys.orgBoxPriv.unb64(), keys.orgBoxPub.unb64())
+                    val orgBox = KeyPair(validBoxPriv.unb64(), summary.orgBoxPub.unb64())
                     val raw = runCatching { SealedBox.open(orgBox, jr.sealed.unb64()) }.getOrNull() ?: continue
-                    val inner = decode(JoinInner.serializer(), raw.decodeToString()) ?: continue
-                    if (inner.pseudonym != tx.author) continue
+                    val inner = decodeOrNull(JoinInner.serializer(), raw.decodeToString()) ?: continue
+                    if (inner.pseudonym != tx.author || inner.note.length > 500) continue
+                    if (runCatching { inner.boxPub.unb64().size }.getOrNull() != 32) continue
                     val ok = runCatching {
                         Crypto.ed25519Verify(inner.identity.unb64(), inner.signingBytes(orgId), inner.sig.unb64())
                     }.getOrDefault(false)
                     if (!ok || inner.identity in members) continue
+                    if (joins.size >= 200 && inner.identity !in joins) continue
                     joins[inner.identity] = JoinView(inner.identity, registry.handleOf(inner.identity), inner.boxPub, inner.note, tx.time)
                 }
 
                 TxKind.BALLOT -> {
                     val (_, plain) = openOrgMsg(tx) ?: continue
-                    val ballot = decode(SecretBallot.serializer(), plain.decodeToString()) ?: continue
+                    val ballot = decodeOrNull(SecretBallot.serializer(), plain.decodeToString()) ?: continue
                     val poll = polls[ballot.pollId] ?: continue
                     if (!poll.secret || poll.closedManually || tx.time > poll.closesAt) continue
-                    if (!validChoices(ballot.choices, poll) || ballot.ring.keyImage in poll.keyImages) continue
+                    if (!validChoices(ballot.choices, poll) || ballot.ring.keyImage in poll.ballots) continue
                     val ring = poll.eligible.map { it.unb64() }
                     val ok = Ring.verify(SecretBallot.message(orgId, poll.id, ballot.choices), ring, ballot.ring, SecretBallot.context(orgId, poll.id))
                     if (!ok) continue
-                    val tallies = poll.tallies.toMutableList()
-                    ballot.choices.forEach { tallies[it]++ }
-                    polls[poll.id] = poll.copy(keyImages = poll.keyImages + ballot.ring.keyImage, tallies = tallies)
+                    polls[poll.id] = poll.copy(ballots = poll.ballots + (ballot.ring.keyImage to ballot.choices))
                 }
 
                 TxKind.MSG -> {
                     val (msg, plain) = openOrgMsg(tx) ?: continue
-                    val inner = decode(InnerMsg.serializer(), plain.decodeToString()) ?: continue
+                    val inner = decodeOrNull(InnerMsg.serializer(), plain.decodeToString()) ?: continue
                     val sigOk = runCatching {
                         Crypto.ed25519Verify(inner.identity.unb64(), InnerMsg.signingBytes(orgId, tx.author, inner.action), inner.sig.unb64())
                     }.getOrDefault(false)
@@ -259,10 +339,11 @@ object StateBuilder {
 
                     if (action is OrgAction.Found) {
                         if (founder != null || tx.author != founderPseudonym) continue
-                        if (action.roles.none { it.id == action.founderRole }) continue
+                        val foundRoles = action.roles.take(MAX_ROLES).filter { validRole(it) }
+                        if (foundRoles.none { it.id == action.founderRole }) continue
                         founder = actor
-                        description = action.description
-                        action.roles.forEach { roles[it.id] = it }
+                        description = action.description.take(2000)
+                        foundRoles.forEach { roles[it.id] = it }
                         val boxPub = registry.users[actor]?.boxPub ?: ""
                         members[actor] = MemberView(actor, registry.handleOf(actor), boxPub, action.founderRole, admin = true)
                         bindings[tx.author] = actor
@@ -271,14 +352,17 @@ object StateBuilder {
                     if (actor !in members) continue
                     bindings[tx.author] = actor
                     val cur = view()
+                    val myRank = cur.rankOf(actor)
+                    val isAdmin = cur.isAdmin(actor)
 
                     when (action) {
                         is OrgAction.Found -> Unit
                         is OrgAction.AddMember -> {
                             val role = roles[action.roleId] ?: continue
                             if (!cur.can(actor, Perm.MANAGE_MEMBERS)) continue
-                            if (!cur.isAdmin(actor) && role.rank >= cur.rankOf(actor)) continue
+                            if (!isAdmin && role.rank >= myRank) continue
                             if (action.member in members) continue
+                            if (runCatching { action.boxPub.unb64().size }.getOrNull() != 32) continue
                             members[action.member] = MemberView(action.member, registry.handleOf(action.member), action.boxPub, role.id, false)
                             joins.remove(action.member)
                         }
@@ -286,27 +370,39 @@ object StateBuilder {
                             val target = members[action.member] ?: continue
                             val role = roles[action.roleId] ?: continue
                             if (!cur.can(actor, Perm.MANAGE_MEMBERS)) continue
-                            if (!cur.isAdmin(actor) && (role.rank >= cur.rankOf(actor) || cur.rankOf(target.identity) >= cur.rankOf(actor))) continue
+                            if (!isAdmin && (role.rank >= myRank || cur.rankOf(target.identity) >= myRank)) continue
                             members[action.member] = target.copy(roleId = role.id)
                         }
                         is OrgAction.SetAdmin -> {
                             val target = members[action.member] ?: continue
-                            if (!cur.isAdmin(actor) || target.identity == founder) continue
+                            if (!isAdmin || target.identity == founder) continue
                             members[action.member] = target.copy(admin = action.admin)
                         }
                         is OrgAction.RemoveMember -> {
                             val target = members[action.member] ?: continue
                             if (target.identity == founder) continue
-                            val allowed = actor == target.identity ||
-                                cur.isAdmin(actor) ||
-                                (cur.can(actor, Perm.MANAGE_MEMBERS) && cur.rankOf(target.identity) < cur.rankOf(actor))
+                            val allowed = actor == target.identity || isAdmin ||
+                                (cur.can(actor, Perm.MANAGE_MEMBERS) && cur.rankOf(target.identity) < myRank)
                             if (!allowed) continue
                             members.remove(action.member)
                             voteKeys.remove(action.member)
                         }
+                        is OrgAction.NewEpoch -> {
+                            if (!isAdmin && !cur.can(actor, Perm.MANAGE_MEMBERS)) continue
+                            if (action.epoch <= 0 || action.commit.length != 64) continue
+                            orgCommits.getOrPut(action.epoch) { HashSet() } += action.commit
+                        }
                         is OrgAction.DefineRole -> {
-                            if (!cur.can(actor, Perm.MANAGE_ROLES)) continue
-                            if (!cur.isAdmin(actor) && action.role.rank >= cur.rankOf(actor)) continue
+                            if (!cur.can(actor, Perm.MANAGE_ROLES) || !validRole(action.role)) continue
+                            if (roles.size >= MAX_ROLES && action.role.id !in roles) continue
+                            if (!isAdmin) {
+                                // Nadie puede crear o rebajar un cargo igual o superior al suyo,
+                                // ni dar permisos que no tiene.
+                                val existing = roles[action.role.id]
+                                val myPerms = cur.roleOf(actor)?.perms.orEmpty()
+                                if (action.role.rank >= myRank || (existing != null && existing.rank >= myRank)) continue
+                                if (!myPerms.containsAll(action.role.perms)) continue
+                            }
                             roles[action.role.id] = action.role
                         }
                         is OrgAction.CreateDebate -> {
@@ -322,19 +418,23 @@ object StateBuilder {
                         is OrgAction.Post -> {
                             val d = debates[action.debateId] ?: continue
                             if (d.closed || !cur.can(actor, Perm.POST)) continue
-                            val files = action.files.filter { f -> f.chunks.all { it in msg.chunks } }
-                            debates[action.debateId] = d.copy(posts = d.posts + PostView(id, actor, registry.handleOf(actor), tx.time, action.text.take(10_000), files))
+                            if (action.files.size > MAX_ATTACHMENTS || action.files.any { !validFile(it, msg.chunks) }) continue
+                            action.files.forEach { wanted += it.chunks }
+                            debates[action.debateId] = d.copy(posts = d.posts + PostView(id, actor, registry.handleOf(actor), tx.time, action.text.take(10_000), action.files))
                         }
                         is OrgAction.SetAppearance -> {
-                            if (!cur.isAdmin(actor) || !COLOR.matches(action.color)) continue
+                            if (!isAdmin || !COLOR.matches(action.color)) continue
+                            val l = action.logo
+                            if (l != null && (!l.mime.startsWith("image/") || l.size > 2L * 1024 * 1024 || !validFile(l, msg.chunks))) continue
                             color = action.color.uppercase()
-                            logo = action.logo?.takeIf { l ->
-                                l.mime.startsWith("image/") && l.size <= 2L * 1024 * 1024 && l.chunks.all { it in msg.chunks }
-                            }
+                            logo = l
+                            l?.let { wanted += it.chunks }
                         }
                         is OrgAction.VoteKey -> {
                             val k = runCatching { action.key.unb64() }.getOrNull() ?: continue
                             if (k.size != 33) continue
+                            // Una clave de voto no puede pertenecer a dos personas.
+                            if (voteKeys.any { (who, key) -> key == action.key && who != actor }) continue
                             voteKeys[actor] = action.key
                         }
                         is OrgAction.CreatePoll -> {
@@ -343,41 +443,40 @@ object StateBuilder {
                             if (action.closesAt <= tx.time || action.title.isBlank()) continue
                             if (action.secret) {
                                 if (action.eligible.isEmpty() || action.eligible.toSet().size != action.eligible.size) continue
-                                val allowedKeys = members.keys
-                                    .filter { cur.can(it, Perm.VOTE) && cur.rankOf(it) >= action.minRank }
-                                    .mapNotNull { voteKeys[it] }.toSet()
+                                val allowedKeys = cur.voteCensus(action.minRank).mapNotNull { voteKeys[it] }.toSet()
                                 if (!allowedKeys.containsAll(action.eligible)) continue
                             }
                             polls[action.pollId] = PollView(
                                 action.pollId, action.title.take(200), action.description.take(4000),
                                 action.options.map { it.take(200) }, action.maxChoices, action.secret, action.closesAt,
                                 action.minRank, actor, registry.handleOf(actor), tx.time, false,
-                                if (action.secret) action.eligible else emptyList(), emptyMap(), emptySet(),
+                                if (action.secret) action.eligible else emptyList(), emptyMap(), emptyMap(),
                                 List(action.options.size) { 0 },
                             )
                         }
                         is OrgAction.Vote -> {
                             val poll = polls[action.pollId] ?: continue
                             if (poll.secret || poll.closedManually || tx.time > poll.closesAt) continue
-                            if (!cur.can(actor, Perm.VOTE) || cur.rankOf(actor) < poll.minRank) continue
+                            if (!cur.can(actor, Perm.VOTE) || myRank < poll.minRank) continue
                             if (!validChoices(action.choices, poll)) continue
-                            val votes = poll.votes + (actor to action.choices)
-                            val tallies = MutableList(poll.options.size) { 0 }
-                            votes.values.forEach { cs -> cs.forEach { tallies[it]++ } }
-                            polls[poll.id] = poll.copy(votes = votes, tallies = tallies)
+                            polls[poll.id] = poll.copy(votes = poll.votes + (actor to action.choices))
                         }
                         is OrgAction.ClosePoll -> {
                             val poll = polls[action.pollId] ?: continue
-                            if (poll.creator != actor && !cur.isAdmin(actor)) continue
-                            polls[poll.id] = poll.copy(closedManually = true)
+                            if (poll.closedManually || (poll.creator != actor && !isAdmin)) continue
+                            val known = if (poll.secret) poll.ballots.keys else poll.votes.keys
+                            // Solo se pueden fijar papeletas que existen; las que falten no se inventan.
+                            polls[poll.id] = poll.copy(closedManually = true, counted = action.counted.filter { it in known }.toSet())
                         }
                         is OrgAction.Ledger -> {
                             if (!cur.can(actor, Perm.EDIT_ACCOUNTS) || action.entryId in ledger) continue
                             val ct = runCatching { action.ct.unb64() }.getOrNull() ?: continue
                             val data = financeKeys[action.epoch].orEmpty()
                                 .firstNotNullOfOrNull { SecretBox.open(it, ct, "fin|$orgId".utf8()) }
-                                ?.let { decode(LedgerData.serializer(), it.decodeToString()) }
-                                ?.let { d -> d.copy(files = d.files.filter { f -> f.chunks.all { it in msg.chunks } }) }
+                                ?.let { decodeOrNull(LedgerData.serializer(), it.decodeToString()) }
+                                ?.takeIf { d -> d.files.size <= MAX_ATTACHMENTS && d.files.all { validFile(it, msg.chunks) } && d.amountCents > 0 }
+                            // Sin clave de finanzas no se sabe qué trozos son: se guardan igual para poder reenviarlos.
+                            wanted += msg.chunks
                             ledger[action.entryId] = LedgerEntryView(action.entryId, actor, registry.handleOf(actor), tx.time, action.epoch, data, false, "")
                         }
                         is OrgAction.VoidEntry -> {
@@ -386,17 +485,30 @@ object StateBuilder {
                             ledger[action.entryId] = e.copy(voided = true, voidReason = action.reason.take(500))
                         }
                         is OrgAction.FinanceAccess -> {
-                            if (!cur.isAdmin(actor) && !cur.can(actor, Perm.EDIT_ACCOUNTS)) continue
-                            financeAccess.getOrPut(action.epoch) { HashSet() } += action.members
+                            if (!isAdmin && !cur.can(actor, Perm.EDIT_ACCOUNTS)) continue
+                            if (action.epoch < 0 || action.commit.length != 64) continue
+                            financeAccess.getOrPut(action.epoch) { HashSet() } += action.members.filter { it in members }
+                            finCommits.getOrPut(action.epoch) { HashSet() } += action.commit
                         }
                     }
                 }
             }
         }
-        if (founder == null && keys == null) return null
-        return view()
+        // Recuento final: con cierre fijado, solo cuentan las papeletas incluidas en él.
+        for ((pid, p) in polls) {
+            val source: Collection<List<Int>> = if (p.secret) {
+                p.ballots.filterKeys { p.counted == null || it in p.counted }.values
+            } else {
+                p.votes.filterKeys { p.counted == null || it in p.counted }.values
+            }
+            val tallies = MutableList(p.options.size) { 0 }
+            source.forEach { cs -> cs.forEach { tallies[it]++ } }
+            polls[pid] = p.copy(tallies = tallies)
+        }
+        val found = Commits(orgCommits.mapValues { it.value.toSet() }, finCommits.mapValues { it.value.toSet() })
+        return (if (founder == null) null else view()) to found
     }
 
-    private fun <T> decode(s: kotlinx.serialization.KSerializer<T>, json: String): T? =
-        runCatching { PolisJson.decodeFromString(s, json) }.getOrNull()
+    private fun validRole(r: Role) =
+        r.id.length in 1..40 && r.name.length in 1..60 && r.rank in 0..1_000_000 && r.id.all { it.isLetterOrDigit() || it == '_' || it == '-' }
 }

@@ -24,8 +24,11 @@ class CoreTest {
         val kp = Crypto.ed25519KeyPair()
         val tx = Tx.create(kp, emptyList(), TxKind.USER, """{"handle":"ana","boxPub":""}""")
         assertTrue(tx.isStructurallyValid())
-        assertTrue(tx.hash().leadingZeroBits() >= Tx.POW_BITS)
         assertFalse(tx.copy(body = """{"handle":"eva","boxPub":""}""").isStructurallyValid())
+        // Cambiar el tipo a uno más barato invalida la prueba de trabajo o la firma.
+        assertFalse(tx.copy(kind = TxKind.MSG).isStructurallyValid())
+        assertFalse(tx.copy(nonce = tx.nonce + 1).isStructurallyValid())
+        assertFalse(tx.copy(v = 1).isStructurallyValid())
         val parsed = Tx.parse(tx.wire())!!
         assertEquals(tx.id(), parsed.id())
     }
@@ -33,9 +36,9 @@ class CoreTest {
     @Test
     fun tangleOrdersParentsFirstAndWaitsForMissing() {
         val kp = Crypto.ed25519KeyPair()
-        val a = Tx.create(kp, emptyList(), TxKind.USER, "{}")
-        val b = Tx.create(kp, listOf(a.id()), TxKind.USER, "{}")
-        val c = Tx.create(kp, listOf(a.id(), b.id()), TxKind.USER, "{}")
+        val a = Tx.create(kp, emptyList(), TxKind.MSG, "{}")
+        val b = Tx.create(kp, listOf(a.id()), TxKind.MSG, "{}")
+        val c = Tx.create(kp, listOf(a.id(), b.id()), TxKind.MSG, "{}")
         val t = Tangle()
         assertTrue(t.add(c) is Tangle.AddResult.MissingParents)
         assertTrue(t.add(b) is Tangle.AddResult.MissingParents)

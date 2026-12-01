@@ -25,6 +25,8 @@ class UpnpPortMapper : PortMapper {
         runCatching {
             val location = discover() ?: return@runCatching null
             val uri = URI(location)
+            // El router debe estar en la red local: no seguimos direcciones externas.
+            if (uri.host == null || !Addresses.isLocal(uri.host)) return@runCatching null
             val desc = http(uri, "GET", uri.rawPath ?: "/", null, null) ?: return@runCatching null
             val (serviceType, control) = findService(desc) ?: return@runCatching null
             val controlUri = uri.resolve(control)
@@ -41,7 +43,7 @@ class UpnpPortMapper : PortMapper {
             val ext = soap(controlUri, serviceType, "GetExternalIPAddress", emptyMap())
                 ?.let { Regex("<NewExternalIPAddress>([^<]+)</NewExternalIPAddress>").find(it)?.groupValues?.get(1) }
                 ?: return@runCatching null
-            if (isPrivate(ext)) null else PeerAddress(ext.trim(), port)
+            if (Addresses.isLocal(ext.trim()) || isCgnat(ext.trim())) null else PeerAddress(ext.trim(), port)
         }.getOrNull()
     }
 
@@ -99,17 +101,27 @@ class UpnpPortMapper : PortMapper {
                 append("Connection: close\r\n\r\n")
             }
             s.getOutputStream().apply { write(head.encodeToByteArray()); write(bytes); flush() }
-            val resp = s.getInputStream().readBytes().decodeToString()
+            // Respuesta acotada: un dispositivo malicioso de la red no puede agotar la memoria.
+            val resp = readBounded(s.getInputStream(), 64 * 1024).decodeToString()
             val status = resp.lineSequence().firstOrNull() ?: return null
             if (!status.contains(" 200")) return null
             return resp.substringAfter("\r\n\r\n")
         }
     }
 
-    private fun isPrivate(ip: String): Boolean {
-        val p = ip.trim().split('.').mapNotNull { it.toIntOrNull() }
-        if (p.size != 4) return true
-        return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] in 16..31) ||
-            (p[0] == 100 && p[1] in 64..127) || p[0] == 0
+    private fun readBounded(input: java.io.InputStream, max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (out.size() < max) {
+            val n = input.read(buf, 0, minOf(buf.size, max - out.size()))
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun isCgnat(ip: String): Boolean {
+        val p = ip.split('.').mapNotNull { it.toIntOrNull() }
+        return p.size != 4 || (p[0] == 100 && p[1] in 64..127) || p[0] == 0
     }
 }

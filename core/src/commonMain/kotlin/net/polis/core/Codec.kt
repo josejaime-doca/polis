@@ -13,6 +13,13 @@ val PolisJson = Json {
     classDiscriminator = "t"
 }
 
+/** Decodifica JSON sin lanzar excepciones: los datos de la red no son de fiar. */
+fun <T> decodeOrNull(serializer: kotlinx.serialization.KSerializer<T>, json: String): T? =
+    runCatching { PolisJson.decodeFromString(serializer, json) }.getOrNull()
+
+fun <T> encodeJson(serializer: kotlinx.serialization.SerializationStrategy<T>, value: T): String =
+    PolisJson.encodeToString(serializer, value)
+
 fun ByteArray.b64(): String = Base64.UrlSafe.encode(this)
 fun String.unb64(): ByteArray = Base64.UrlSafe.decode(this)
 

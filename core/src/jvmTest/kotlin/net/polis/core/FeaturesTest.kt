@@ -26,8 +26,10 @@ class FeaturesTest {
 
     @Test
     fun compactPeers() {
-        val peers = MainlineDht.decodeCompactPeers(listOf(byteArrayOf(192.toByte(), 168.toByte(), 1, 10, 0xB9.toByte(), 0x6E)))
-        assertEquals(PeerAddress("192.168.1.10", 47470), peers.single())
+        val peers = MainlineDht.decodeCompactPeers(listOf(byteArrayOf(81, 40, 1, 10, 0xB9.toByte(), 0x6E)))
+        assertEquals(PeerAddress("81.40.1.10", 47470), peers.single())
+        // La DHT no puede dirigirnos a la red local.
+        assertTrue(MainlineDht.decodeCompactPeers(listOf(byteArrayOf(192.toByte(), 168.toByte(), 1, 10, 0xB9.toByte(), 0x6E))).isEmpty())
     }
 
     @Test

@@ -80,9 +80,22 @@ object TxKind {
 @Serializable
 data class RegisterUser(val handle: String, val boxPub: String)
 
-/** Registro público de una #organización. Autor: seudónimo del fundador. */
+/**
+ * Registro público de una #organización. Autor: seudónimo del fundador.
+ * El orgId se deriva del autor, de la clave de la organización y de una sal, así que nadie más
+ * puede publicar otro registro con el mismo orgId (necesitaría la clave privada del autor).
+ * [keyCommit] es el hash de la clave del epoch 0: impide que alguien entregue claves falsas.
+ */
 @Serializable
-data class CreateOrg(val orgId: String, val name: String, val orgBoxPub: String)
+data class CreateOrg(val orgId: String, val name: String, val orgBoxPub: String, val salt: String, val keyCommit: String) {
+    companion object {
+        fun deriveId(author: String, orgBoxPub: String, salt: String): String =
+            Crypto.sha256("polis-org|$author|$orgBoxPub|$salt".utf8()).copyOf(16).hex()
+    }
+}
+
+/** Compromiso (hash) de una clave simétrica: permite comprobar una clave recibida sin revelarla. */
+fun keyCommit(keyB64: String): String = Crypto.sha256("polis-key|".utf8() + keyB64.unb64()).hex()
 
 /** Reparto de claves: cajas selladas anónimas, una por destinatario. */
 @Serializable
@@ -149,6 +162,10 @@ sealed class OrgAction {
     @Serializable @SerialName("remove")
     data class RemoveMember(val member: String) : OrgAction()
 
+    /** Nueva clave de la organización tras una expulsión: solo se publica su compromiso (hash). */
+    @Serializable @SerialName("epoch")
+    data class NewEpoch(val epoch: Int, val commit: String) : OrgAction()
+
     @Serializable @SerialName("defrole")
     data class DefineRole(val role: Role) : OrgAction()
 
@@ -189,8 +206,12 @@ sealed class OrgAction {
     @Serializable @SerialName("vote")
     data class Vote(val pollId: String, val choices: List<Int>) : OrgAction()
 
+    /**
+     * Cierre con recuento fijado: lista de papeletas contadas (imágenes de clave en voto secreto,
+     * identidades en nominal). Cada votante puede comprobar que su papeleta está incluida.
+     */
     @Serializable @SerialName("closepoll")
-    data class ClosePoll(val pollId: String) : OrgAction()
+    data class ClosePoll(val pollId: String, val counted: List<String> = emptyList()) : OrgAction()
 
     // ---- Contabilidad ----
 
@@ -201,9 +222,9 @@ sealed class OrgAction {
     @Serializable @SerialName("void")
     data class VoidEntry(val entryId: String, val reason: String) : OrgAction()
 
-    /** Registro de a quién se ha entregado la clave de finanzas de un epoch. */
+    /** Registro de a quién se ha entregado la clave de finanzas de un epoch, con su compromiso. */
     @Serializable @SerialName("finaccess")
-    data class FinanceAccess(val epoch: Int, val members: List<String>) : OrgAction()
+    data class FinanceAccess(val epoch: Int, val members: List<String>, val commit: String) : OrgAction()
 }
 
 /** Contenido descifrado de un movimiento contable. Importes en céntimos. */

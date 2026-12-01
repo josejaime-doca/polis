@@ -11,7 +11,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
@@ -61,10 +63,14 @@ class PolisNode(
 ) {
     companion object {
         private const val MAX_CHANNELS = 24
+        private const val MAX_INCOMING = 48
         private const val GOSSIP_INTERVAL_MS = 15_000L
         private const val CHUNK_RETRY_MS = 30_000L
+        private const val BAN_MS = 10 * 60_000L
         private const val INVITE_TTL_MS = 14L * 24 * 3600 * 1000
         private const val DAY_MS = 24L * 3600 * 1000
+        /** Si quien convoca no cierra una votación, la administración la cierra pasado este margen. */
+        private const val CLOSE_GRACE_MS = 3600_000L
 
         fun inviteTopic(token: String): ByteArray = Crypto.sha256("polis-invite|$token".utf8()).copyOf(20)
         fun orgTopic(orgBoxPriv: String, orgId: String, day: Long): ByteArray =
@@ -77,6 +83,10 @@ class PolisNode(
 
     private val channelsLock = Mutex()
     private val channels = LinkedHashMap<String, SecureChannel>()
+    private val limiters = HashMap<SecureChannel, Pair<RateLimiter, RateLimiter>>()
+    private val banned = HashMap<String, Long>()
+    private var incoming = 0
+    private val handshakes = Semaphore(8)
     private val knownAddresses = LinkedHashSet<String>()
     private val dialing = HashSet<String>()
     private val chunkRequests = HashMap<String, Long>()
@@ -102,8 +112,9 @@ class PolisNode(
     fun start() {
         scope.launch(Dispatchers.Default) {
             mutex.withLock {
-                identity = storage.loadIdentity()?.let { runCatching { PolisJson.decodeFromString(Identity.serializer(), it) }.getOrNull() }
-                for (w in storage.loadTxs()) Tx.parse(w)?.let { tangle.add(it, validate = false) }
+                identity = storage.loadIdentity()?.let { decodeOrNull(Identity.serializer(), it) }
+                // También se valida lo guardado en disco: un archivo manipulado no entra en el estado.
+                for (w in storage.loadTxs()) Tx.parse(w)?.let { tangle.add(it) }
                 knownAddresses += storage.loadPeers()
             }
             recompute()
@@ -120,33 +131,23 @@ class PolisNode(
     }
 
     private fun startNetwork() {
-        if (networkJob != null) return
-        val me = identity ?: return
+        if (networkJob != null || identity == null) return
         networkJob = scope.launch(Dispatchers.Default) {
-            launch { runCatching { transport.listen { conn -> handleConnection(conn, initiator = false) } } }
+            launch { runCatching { transport.listen { conn -> acceptIncoming(conn) } } }
             discovery?.let { d ->
-                launch {
-                    runCatching {
-                        d.run(me.signPub, transport.port) { addr, peerId ->
-                            scope.launch { if (!isConnected(peerId)) dial(addr) }
-                        }
-                    }
-                }
+                launch { runCatching { d.run(transport.port, announce = { !torOn }) { addr -> scope.launch { dial(addr) } } } }
             }
             launch { internetLoop() }
             while (true) {
                 _state.update { it.copy(localAddresses = selfAddresses()) }
-                val tips = mutex.withLock { tangle.tips() }
-                broadcast(Wire.Tips(tips))
+                broadcast(Wire.Tips(mutex.withLock { tangle.tips() }))
                 requestMissingChunks()
                 maintain()
                 if (torOn) {
                     // Al activar Tor se cierran las conexiones directas por internet que revelan la IP.
-                    val exposed = channelsLock.withLock { channels.values.filter { !allowed(it.remote.toString()) } }
-                    exposed.forEach { it.close() }
+                    channelsLock.withLock { channels.values.filter { !allowed(it.remote.toString()) } }.forEach { it.close() }
                 }
-                val connectedCount = channelsLock.withLock { channels.size }
-                if (connectedCount < MAX_CHANNELS) {
+                if (channelsLock.withLock { channels.size } < MAX_CHANNELS) {
                     val candidates = mutex.withLock { knownAddresses.toList() }
                     for (a in candidates.filter { allowed(it) }.shuffled().take(6)) PeerAddress.parse(a)?.let { launch { dial(it) } }
                 }
@@ -156,16 +157,13 @@ class PolisNode(
     }
 
     /**
-     * Conectividad por internet sin servidores propios:
-     * 1) abre el puerto en el router si hay UPnP;
-     * 2) busca y se anuncia en la DHT pública en puntos de encuentro secretos
-     *    (uno por organización, que cambia cada día, y uno por invitación abierta).
+     * Conectividad por internet sin servidores propios. Con Tor, nada más (la .onion ya es
+     * alcanzable). Sin Tor: UPnP y puntos de encuentro secretos en la DHT pública.
      */
     private suspend fun internetLoop() = coroutineScope {
         delay(3_000)
         while (true) {
             if (torOn) {
-                // Con Tor no se usa ni la DHT ni UPnP: revelarían la IP pública.
                 _state.update { it.copy(publicAddress = null, observedIps = emptyList(), internetStatus = anonymity?.status ?: "") }
                 delay(5_000)
                 continue
@@ -178,12 +176,10 @@ class PolisNode(
                 var found = 0
                 for (topic in topics) {
                     if (torOn) break
-                    val peers = runCatching { r.lookup(topic) }.getOrDefault(emptyList())
                     val self = selfAddresses().toSet()
-                    peers.filter { it.toString() !in self }.take(12).forEach { a ->
-                        found++
-                        launch { dial(a) }
-                    }
+                    runCatching { r.lookup(topic) }.getOrDefault(emptyList())
+                        .filter { it.toString() !in self }.take(12)
+                        .forEach { a -> found++; launch { dial(a) } }
                     runCatching { r.announce(topic, transport.port) }
                 }
                 _state.update {
@@ -197,9 +193,7 @@ class PolisNode(
                     )
                 }
             }
-            val connected = channelsLock.withLock { channels.size }
-            // Espera en tramos cortos para reaccionar enseguida si se activa Tor.
-            val wait = if (connected == 0) 90_000L else 10 * 60_000L
+            val wait = if (channelsLock.withLock { channels.size } == 0) 90_000L else 10 * 60_000L
             var waited = 0L
             while (waited < wait && !torOn) { delay(5_000); waited += 5_000 }
         }
@@ -210,10 +204,8 @@ class PolisNode(
         val now = nowMillis()
         val day = now / DAY_MS
         val topics = ArrayList<ByteArray>()
-        for ((orgId, k) in me.orgKeys) {
-            if (k.orgBoxPriv.isBlank()) continue
-            if (state.value.orgs[orgId]?.isMember(me.signPub) != true) continue
-            topics += orgTopic(k.orgBoxPriv, orgId, day)
+        for (org in state.value.orgs.values) {
+            if (org.isMember(me.signPub) && org.validOrgBoxPriv.isNotBlank()) topics += orgTopic(org.validOrgBoxPriv, org.orgId, day)
         }
         me.invites.values.filter { it.second > now }.forEach { topics += inviteTopic(it.first) }
         me.requestedTokens.values.forEach { topics += inviteTopic(it) }
@@ -237,39 +229,39 @@ class PolisNode(
         require(h !in state.value.registry.handles) { "@$h ya está en uso" }
         val id = Identity.create(h)
         mutex.withLock { identity = id; saveIdentity() }
-        publish(KeyPair(id.signPriv.unb64(), id.signPub.unb64()), TxKind.USER,
-            PolisJson.encodeToString(RegisterUser.serializer(), RegisterUser(h, id.boxPub)))
+        publish(KeyPair(id.signPriv.unb64(), id.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(h, id.boxPub)))
         startNetwork()
     }
 
     /** Copia de seguridad de la identidad (claves incluidas) cifrada con contraseña (scrypt + ChaCha20-Poly1305). */
     suspend fun exportBackup(password: String): String {
         require(password.length >= 8) { "La contraseña debe tener al menos 8 caracteres" }
-        val json = mutex.withLock { PolisJson.encodeToString(Identity.serializer(), requireIdentity()) }
+        val json = mutex.withLock { encodeJson(Identity.serializer(), requireIdentity()) }
         return withContext(Dispatchers.Default) {
             val salt = Crypto.randomBytes(16)
             val key = Crypto.scrypt(password.utf8(), salt, 32768, 8, 1, 32)
             val box = SecretBox.seal(key, json.utf8(), "polis-backup".utf8())
-            PolisJson.encodeToString(BackupFile.serializer(), BackupFile(1, salt.b64(), 32768, 8, 1, box.b64()))
+            encodeJson(BackupFile.serializer(), BackupFile(1, salt.b64(), 32768, 8, 1, box.b64()))
         }
     }
 
     suspend fun restoreBackup(backup: String, password: String) {
         if (identity != null) error("Ya hay una identidad en este dispositivo")
-        val file = runCatching { PolisJson.decodeFromString(BackupFile.serializer(), backup.trim()) }.getOrNull()
-            ?: error("El archivo no es una copia de seguridad de Polis")
+        val file = decodeOrNull(BackupFile.serializer(), backup.trim()) ?: error("El archivo no es una copia de seguridad de Polis")
+        // Parámetros acotados: un archivo manipulado no puede bloquear el móvil con un scrypt gigante.
+        require(file.n in 16384..1_048_576 && file.r in 1..16 && file.p in 1..4) { "Copia de seguridad no válida" }
         val json = withContext(Dispatchers.Default) {
             val key = Crypto.scrypt(password.utf8(), file.salt.unb64(), file.n, file.r, file.p, 32)
             SecretBox.open(key, file.box.unb64(), "polis-backup".utf8())
         } ?: error("Contraseña incorrecta")
-        val restored = PolisJson.decodeFromString(Identity.serializer(), json.decodeToString())
+        val restored = decodeOrNull(Identity.serializer(), json.decodeToString()) ?: error("Copia de seguridad dañada")
         mutex.withLock { identity = restored; saveIdentity() }
         recompute()
         startNetwork()
     }
 
     private fun saveIdentity() {
-        identity?.let { storage.saveIdentity(PolisJson.encodeToString(Identity.serializer(), it)) }
+        identity?.let { storage.saveIdentity(encodeJson(Identity.serializer(), it)) }
     }
 
     private fun requireIdentity(): Identity = identity ?: error("Primero crea tu @usuario")
@@ -289,6 +281,13 @@ class PolisNode(
         kp
     }
 
+    private suspend fun updateKeys(orgId: String, change: (OrgKeys) -> OrgKeys) = mutex.withLock {
+        val id = requireIdentity()
+        val k = id.orgKeys[orgId] ?: error("Sin claves de la organización")
+        identity = id.copy(orgKeys = id.orgKeys + (orgId to change(k)))
+        saveIdentity()
+    }
+
     // ------------------------------------------------------------------ organizaciones
 
     suspend fun createOrg(name: String, description: String, roles: List<Role> = RolePresets.political) {
@@ -296,52 +295,65 @@ class PolisNode(
         require(Names.isValidOrg(n)) { "El #nombre debe tener entre 3 y 32 caracteres: letras, números, - o _" }
         require(n !in state.value.registry.orgNames) { "#$n ya existe" }
         val me = requireIdentity()
-        val orgId = Crypto.randomBytes(16).hex()
         val orgBox = Crypto.x25519KeyPair()
         val key0 = Crypto.randomBytes(32).b64()
+        // El orgId se deriva del seudónimo fundador: nadie más puede registrar el mismo orgId.
+        val pseudo = Crypto.ed25519KeyPair()
+        val salt = Crypto.randomBytes(16).b64()
+        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), salt)
         val keys = OrgKeys(orgBox.private.b64(), orgBox.public.b64(), mapOf(0 to listOf(key0)))
-        mutex.withLock { identity = requireIdentity().withOrgKeys(orgId, keys); saveIdentity() }
-        val p = pseudonym(orgId)
-        publish(p, TxKind.ORG, PolisJson.encodeToString(CreateOrg.serializer(), CreateOrg(orgId, n, orgBox.public.b64())))
-        publishGrant(orgId, 0, listOf(me.boxPub))
-        sendAction(orgId, OrgAction.Found(description.take(2000), roles, roles.maxBy { it.rank }.id))
+        mutex.withLock {
+            identity = requireIdentity().let {
+                it.copy(
+                    pseudonyms = it.pseudonyms + (orgId to (pseudo.private.b64() to pseudo.public.b64())),
+                    orgKeys = it.orgKeys + (orgId to keys),
+                )
+            }
+            saveIdentity()
+        }
+        publish(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(), CreateOrg(orgId, n, orgBox.public.b64(), salt, keyCommit(key0))))
+        publishGrant(orgId, 0, listOf(me.boxPub), keysOverride = keys)
+        sendAction(orgId, OrgAction.Found(description.take(2000), roles, roles.maxBy { it.rank }.id), bootstrap = true)
         maintain()
     }
 
     /** Une a una organización a partir de un código de invitación: añade sus nodos y pide el ingreso. */
     suspend fun acceptInvite(code: String, note: String) {
         val invite = InviteCode.decode(code) ?: error("Código de invitación no válido")
+        require(invite.orgId.length == 32 && runCatching { invite.orgBoxPub.unb64().size }.getOrNull() == 32) { "Código de invitación no válido" }
+        val peers = invite.peers.take(10).filter { PeerAddress.parse(it) != null && allowed(it) }
         mutex.withLock {
-            invite.peers.forEach { knownAddresses += it }
+            knownAddresses += peers
             storage.savePeers(knownAddresses.toList())
         }
-        invite.peers.mapNotNull { PeerAddress.parse(it) }.forEach { a -> scope.launch { dial(a) } }
+        peers.mapNotNull { PeerAddress.parse(it) }.forEach { a -> scope.launch { dial(a) } }
         requestJoin(invite.orgId, invite.name, invite.orgBoxPub, note, invite.token)
     }
 
     suspend fun requestJoin(orgId: String, name: String, orgBoxPub: String, note: String, token: String = "") {
         val me = requireIdentity()
         if (state.value.orgs[orgId]?.isMember(me.signPub) == true) error("Ya eres miembro de #$name")
+        // Si ya conocemos el registro de la organización, su clave pública manda sobre la del código.
+        val realBoxPub = state.value.registry.orgs[orgId]?.orgBoxPub ?: orgBoxPub
         val p = pseudonym(orgId)
         val inner = JoinInner(me.signPub, me.boxPub, me.handle, p.public.b64(), note.take(500))
         val signed = inner.copy(sig = me.sign(inner.signingBytes(orgId)))
-        val sealed = SealedBox.seal(orgBoxPub.unb64(), PolisJson.encodeToString(JoinInner.serializer(), signed).utf8())
+        val sealed = SealedBox.seal(realBoxPub.unb64(), encodeJson(JoinInner.serializer(), signed).utf8())
         mutex.withLock {
             identity = requireIdentity().let {
                 it.copy(
-                    requested = it.requested + (orgId to name),
+                    requested = it.requested + (orgId to Names.normalizeOrg(name).take(40)),
                     requestedTokens = if (token.isBlank()) it.requestedTokens else it.requestedTokens + (orgId to token),
                 )
             }
             saveIdentity()
         }
-        publish(p, TxKind.JOIN, PolisJson.encodeToString(JoinRequest.serializer(), JoinRequest(orgId, sealed.b64())))
+        publish(p, TxKind.JOIN, encodeJson(JoinRequest.serializer(), JoinRequest(orgId, sealed.b64())))
         if (token.isNotBlank() && !torOn) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
     }
 
     private suspend fun lookupNow(r: Rendezvous, topic: ByteArray) {
-        val peers = runCatching { r.lookup(topic) }.getOrDefault(emptyList())
-        peers.take(12).forEach { a -> scope.launch { dial(a) } }
+        runCatching { r.lookup(topic) }.getOrDefault(emptyList()).take(12).forEach { a -> scope.launch { dial(a) } }
         runCatching { r.announce(topic, transport.port) }
     }
 
@@ -376,19 +388,19 @@ class PolisNode(
         sendAction(orgId, OrgAction.SetAppearance(color, ref), chunks)
     }
 
-    /** Expulsa a un miembro y rota la clave: lo publicado desde ahora ya no podrá leerlo. */
+    /**
+     * Expulsa a un miembro y rota la clave: se publica el compromiso de la clave nueva (cifrado con
+     * la anterior) y se entrega a los que quedan. Lo publicado desde ahora ya no podrá leerlo.
+     */
     suspend fun removeMember(orgId: String, member: String) {
         sendAction(orgId, OrgAction.RemoveMember(member))
-        recompute()
         val org = orgOrFail(orgId)
         if (org.isMember(member)) error("No tienes permiso para expulsar a este miembro")
         val newEpoch = org.currentEpoch + 1
-        mutex.withLock {
-            val id = requireIdentity()
-            val k = id.orgKeys[orgId] ?: error("Sin claves de la organización")
-            identity = id.withOrgKeys(orgId, k.copy(keys = mapOf(newEpoch to listOf(Crypto.randomBytes(32).b64())), financeKeys = emptyMap()))
-            saveIdentity()
-        }
+        val newKey = Crypto.randomBytes(32).b64()
+        sendAction(orgId, OrgAction.NewEpoch(newEpoch, keyCommit(newKey)))
+        updateKeys(orgId) { it.copy(keys = OrgKeys.mergeMaps(it.keys, mapOf(newEpoch to listOf(newKey)))) }
+        recompute()
         publishGrant(orgId, newEpoch, org.members.values.map { it.boxPub }.filter { it.isNotBlank() })
         maintain()
     }
@@ -406,6 +418,7 @@ class PolisNode(
 
     suspend fun post(orgId: String, debateId: String, text: String, files: List<LocalFile>) {
         require(text.isNotBlank() || files.isNotEmpty()) { "Escribe algo o adjunta un archivo" }
+        require(files.size <= 5) { "Como máximo 5 archivos por intervención" }
         val encrypted = withContext(Dispatchers.Default) { files.map { Chunks.encrypt(it.name, it.mime, it.bytes) } }
         sendAction(orgId, OrgAction.Post(debateId, text.trim(), encrypted.map { it.ref }), encrypted.flatMap { it.chunks })
     }
@@ -427,9 +440,7 @@ class PolisNode(
         require(title.isNotBlank()) { "La votación necesita un título" }
         require(opts.size in 2..20) { "Pon entre 2 y 20 opciones" }
         require(closesAt > nowMillis()) { "La fecha de cierre debe ser futura" }
-        val eligible = if (secret) {
-            org.members.keys.filter { org.can(it, Perm.VOTE) && org.rankOf(it) >= minRank }.mapNotNull { org.voteKeys[it] }.distinct()
-        } else emptyList()
+        val eligible = if (secret) org.voteCensus(minRank).mapNotNull { org.voteKeys[it] }.distinct() else emptyList()
         if (secret) require(eligible.isNotEmpty()) { "Ningún miembro con derecho a voto tiene aún su clave de voto registrada" }
         sendAction(orgId, OrgAction.CreatePoll(Crypto.randomBytes(12).hex(), title.trim(), description.trim(), opts,
             maxChoices.coerceIn(1, opts.size), secret, closesAt, minRank, eligible))
@@ -445,31 +456,41 @@ class PolisNode(
             return
         }
         val vk = voteKey(orgId)
-        val myKey = vk.public.b64()
-        val index = poll.eligible.indexOf(myKey)
+        val index = poll.eligible.indexOf(vk.public.b64())
         require(index >= 0) { "No figurabas en el censo cuando se convocó esta votación" }
         val ring = poll.eligible.map { it.unb64() }
         val ctx = SecretBallot.context(orgId, pollId)
         require(Ring.keyImage(vk.private, ring, ctx) !in poll.keyImages) { "Ya has votado en esta votación" }
         val sorted = choices.sorted()
         val sig = withContext(Dispatchers.Default) { Ring.sign(SecretBallot.message(orgId, pollId, sorted), ring, index, vk.private, ctx) }
-        val ballot = PolisJson.encodeToString(SecretBallot.serializer(), SecretBallot(pollId, sorted, sig))
-        val keys = mutex.withLock { requireIdentity().orgKeys[orgId] } ?: error("No tienes las claves de esta organización")
-        val epoch = keys.currentEpoch
-        val key = keys.keys[epoch]?.firstOrNull()?.unb64() ?: error("Clave no disponible")
+        val ballot = encodeJson(SecretBallot.serializer(), SecretBallot(pollId, sorted, sig))
+        val (epoch, key) = currentKey(org)
         val ct = SecretBox.seal(key, ballot.utf8(), orgId.utf8())
         // Autor de un solo uso: la papeleta no se puede vincular con nadie.
-        publish(Crypto.ed25519KeyPair(), TxKind.BALLOT, PolisJson.encodeToString(OrgMsg.serializer(), OrgMsg(orgId, epoch, ct.b64())))
+        publish(Crypto.ed25519KeyPair(), TxKind.BALLOT, encodeJson(OrgMsg.serializer(), OrgMsg(orgId, epoch, ct.b64())))
+    }
+
+    private fun myKeyImage(orgId: String, poll: PollView): String? {
+        val vk = identity?.voteKeys?.get(orgId) ?: return null
+        if (vk.second !in poll.eligible) return null
+        return Ring.keyImage(vk.first.unb64(), poll.eligible.map { it.unb64() }, SecretBallot.context(orgId, poll.id))
     }
 
     /** ¿He votado ya? En voto secreto se comprueba con mi imagen de clave, que solo yo puedo calcular. */
     fun hasVoted(orgId: String, poll: PollView): Boolean {
         val me = identity ?: return false
-        if (!poll.secret) return me.signPub in poll.votes
-        val vk = me.voteKeys[orgId] ?: return false
-        if (vk.second !in poll.eligible) return false
-        val img = Ring.keyImage(vk.first.unb64(), poll.eligible.map { it.unb64() }, SecretBallot.context(orgId, poll.id))
-        return img in poll.keyImages
+        return if (!poll.secret) me.signPub in poll.votes else myKeyImage(orgId, poll)?.let { it in poll.keyImages } == true
+    }
+
+    /**
+     * Verificación individual: tras el cierre, ¿se contó mi papeleta? Si he votado y no aparece en
+     * el recuento fijado, quien cerró la votación la ha excluido y la app lo avisa.
+     */
+    fun myVoteCounted(orgId: String, poll: PollView): Boolean? {
+        val counted = poll.counted ?: return null
+        val me = identity ?: return null
+        if (!hasVoted(orgId, poll)) return null
+        return if (!poll.secret) me.signPub in counted else myKeyImage(orgId, poll) in counted
     }
 
     fun canVoteIn(orgId: String, poll: PollView): Boolean {
@@ -479,7 +500,12 @@ class PolisNode(
         return !poll.secret || me.voteKeys[orgId]?.second in poll.eligible
     }
 
-    suspend fun closePoll(orgId: String, pollId: String) = sendAction(orgId, OrgAction.ClosePoll(pollId))
+    /** Cierra fijando el recuento con todas las papeletas válidas conocidas. */
+    suspend fun closePoll(orgId: String, pollId: String) {
+        val poll = orgOrFail(orgId).polls.firstOrNull { it.id == pollId } ?: error("Votación no encontrada")
+        val counted = if (poll.secret) poll.ballots.keys.toList() else poll.votes.keys.toList()
+        sendAction(orgId, OrgAction.ClosePoll(pollId, counted))
+    }
 
     // ------------------------------------------------------------------ contabilidad
 
@@ -487,12 +513,12 @@ class PolisNode(
         val org = orgOrFail(orgId)
         require(org.can(requireIdentity().signPub, Perm.EDIT_ACCOUNTS)) { "Tu cargo no permite editar la contabilidad" }
         require(data.amountCents > 0) { "El importe debe ser mayor que cero" }
+        require(files.size <= 5) { "Como máximo 5 justificantes por movimiento" }
         val epoch = org.financeEpoch ?: error("La clave de finanzas aún no se ha creado; espera unos segundos")
-        val finKey = mutex.withLock { requireIdentity().orgKeys[orgId]?.financeKeys?.get(epoch)?.firstOrNull() }
-            ?: error("Aún no has recibido la clave de finanzas")
+        val finKey = org.validFinanceKeys[epoch]?.firstOrNull() ?: error("Aún no has recibido la clave de finanzas")
         val encrypted = withContext(Dispatchers.Default) { files.map { Chunks.encrypt(it.name, it.mime, it.bytes) } }
         val full = data.copy(files = encrypted.map { it.ref })
-        val ct = SecretBox.seal(finKey.unb64(), PolisJson.encodeToString(LedgerData.serializer(), full).utf8(), "fin|$orgId".utf8())
+        val ct = SecretBox.seal(finKey.unb64(), encodeJson(LedgerData.serializer(), full).utf8(), "fin|$orgId".utf8())
         sendAction(orgId, OrgAction.Ledger(Crypto.randomBytes(12).hex(), epoch, ct.b64()), encrypted.flatMap { it.chunks })
     }
 
@@ -514,8 +540,7 @@ class PolisNode(
             }
         }
         if (!torOn) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
-        val st = state.value
-        val peers = (selfAddresses() + st.knownAddresses).filter { allowed(it) }.distinct().take(10)
+        val peers = (selfAddresses() + state.value.knownAddresses).filter { allowed(it) }.distinct().take(10)
         return InviteCode(orgId, org.name, org.orgBoxPub, peers, token).encode()
     }
 
@@ -523,18 +548,33 @@ class PolisNode(
 
     suspend fun addPeer(address: String) {
         val a = PeerAddress.parse(address) ?: error("Dirección no válida. Formato: ip:puerto")
+        require(allowed(a.toString())) { "Con Tor activo solo se puede conectar a direcciones .onion o de la red local" }
         mutex.withLock { knownAddresses += a.toString(); storage.savePeers(knownAddresses.toList()) }
         refreshPeers()
         scope.launch { dial(a) }
     }
 
-    private suspend fun isConnected(peerId: String) = channelsLock.withLock { peerId in channels }
+    private suspend fun isBanned(host: String) = channelsLock.withLock {
+        val until = banned[host] ?: return@withLock false
+        if (until < nowMillis()) { banned.remove(host); false } else true
+    }
+
+    private suspend fun acceptIncoming(conn: Connection) {
+        // Con Tor, por internet solo se entra por la .onion (llega como 127.0.0.1) o desde la red local.
+        val reject = !allowed(conn.remote.toString()) || isBanned(conn.remote.host) ||
+            channelsLock.withLock { (incoming >= MAX_INCOMING).also { full -> if (!full) incoming++ } }
+        if (reject) { conn.close(); return }
+        try {
+            handleConnection(conn, initiator = false)
+        } finally {
+            channelsLock.withLock { incoming-- }
+        }
+    }
 
     /** Conecta y atiende la conexión hasta que se cierra: lanzar siempre en una corrutina aparte. */
     private suspend fun dial(address: PeerAddress) {
         val key = address.toString()
-        if (!allowed(key)) return
-        if (key in selfAddresses()) return
+        if (!allowed(key) || key in selfAddresses() || isBanned(address.host)) return
         val onion = Addresses.isOnion(address.host)
         val skip = channelsLock.withLock {
             if (channels.values.any { it.remote.toString() == key } || key in dialing) true else { dialing += key; false }
@@ -553,7 +593,7 @@ class PolisNode(
     private suspend fun handleConnection(conn: Connection, initiator: Boolean) {
         val me = identity ?: run { conn.close(); return }
         val ch = try {
-            withTimeout(60_000) { SecureChannel.handshake(conn, me, initiator) }
+            handshakes.withPermit { withTimeout(60_000) { SecureChannel.handshake(conn, me, initiator) } }
         } catch (_: Throwable) {
             conn.close(); return
         }
@@ -564,6 +604,8 @@ class PolisNode(
             if (existing == null || initiator == preferInitiator) {
                 existing?.close()
                 channels[ch.peerId] = ch
+                // Mensajes: media 40/s, ráfaga 400. Transacciones nuevas: media 5/s, ráfaga 1000 (sincronización inicial).
+                limiters[ch] = RateLimiter(40.0, 400.0) to RateLimiter(5.0, 1000.0)
                 true
             } else false
         }
@@ -580,16 +622,27 @@ class PolisNode(
             coroutineScope {
                 while (true) {
                     val msg = ch.receive() ?: break
+                    val ok = channelsLock.withLock { limiters[ch]?.first?.tryTake() ?: false }
+                    if (!ok) { ban(ch); break }
                     launch { runCatching { onMessage(ch, msg) } }
                 }
             }
         } catch (_: Throwable) {
         } finally {
             ch.close()
-            channelsLock.withLock { if (channels[ch.peerId] === ch) channels.remove(ch.peerId) }
+            channelsLock.withLock {
+                if (channels[ch.peerId] === ch) channels.remove(ch.peerId)
+                limiters.remove(ch)
+            }
             mutex.withLock { chunkWaiters.values.forEach { it.remove(ch) } }
             refreshPeers()
         }
+    }
+
+    /** Veta temporalmente la dirección de un nodo que abusa (inunda o envía datos no válidos). */
+    private suspend fun ban(ch: SecureChannel) {
+        channelsLock.withLock { banned[ch.remote.host] = nowMillis() + BAN_MS }
+        ch.close()
     }
 
     private suspend fun refreshPeers() {
@@ -604,52 +657,33 @@ class PolisNode(
         for (c in targets) runCatching { c.send(msg) }
     }
 
+    private fun wantedChunks(): Set<String> = state.value.orgs.values.flatMapTo(HashSet()) { it.wantedChunks }
+
     private suspend fun onMessage(from: SecureChannel, msg: Wire) {
         when (msg) {
             is Wire.Tips -> {
                 val unknown = mutex.withLock { msg.ids.take(500).filter { it.length == 64 && it !in tangle } }
-                if (unknown.isNotEmpty()) from.send(Wire.GetTx(unknown))
+                if (unknown.isNotEmpty()) from.send(Wire.GetTx(unknown.take(200)))
             }
             is Wire.GetTx -> {
                 val wires = mutex.withLock { msg.ids.take(200).mapNotNull { tangle[it]?.wire() } }
                 if (wires.isNotEmpty()) from.send(Wire.TxData(wires))
             }
-            is Wire.TxData -> {
-                val added = ArrayList<String>()
-                val missing = LinkedHashSet<String>()
-                withContext(Dispatchers.Default) {
-                    for (w in msg.txs.take(200)) {
-                        val tx = Tx.parse(w) ?: continue
-                        val res = mutex.withLock { tangle.add(tx) }
-                        when (res) {
-                            is Tangle.AddResult.Added -> mutex.withLock {
-                                for (id in res.ids) tangle[id]?.let { storage.appendTx(it.wire()) }
-                                added += res.ids
-                            }
-                            is Tangle.AddResult.MissingParents -> missing += res.missing
-                            else -> Unit
-                        }
-                    }
-                }
-                if (missing.isNotEmpty()) from.send(Wire.GetTx(missing.toList()))
-                if (added.isNotEmpty()) {
-                    recompute()
-                    broadcast(Wire.Tips(added), except = from)
-                    requestMissingChunks()
-                    scope.launch { maintain() }
-                }
-            }
+            is Wire.TxData -> onTxData(from, msg)
             is Wire.GetChunk -> {
                 // Lo que no tengamos lo pedimos a los demás y lo reenviamos al llegar:
                 // así los trozos cruzan nodos intermedios aunque no sean miembros (no pueden leerlos).
                 val forward = ArrayList<String>()
                 for (id in msg.ids.take(16)) {
+                    if (id.length != 64) continue
                     val data = storage.getChunk(id)
                     if (data != null) {
                         from.send(Wire.ChunkData(id, data.b64()))
-                    } else {
-                        val now = nowMillis()
-                        mutex.withLock {
+                        continue
+                    }
+                    val now = nowMillis()
+                    mutex.withLock {
+                        if (chunkWaiters.size < 2000) {
                             chunkWaiters.getOrPut(id) { HashSet() } += from
                             if ((chunkRequests[id] ?: 0L) + CHUNK_RETRY_MS < now) { chunkRequests[id] = now; forward += id }
                         }
@@ -660,9 +694,10 @@ class PolisNode(
             is Wire.ChunkData -> {
                 val data = runCatching { msg.data.unb64() }.getOrNull() ?: return
                 if (!Chunks.isValidChunk(msg.id, data)) return
-                val fresh = !storage.hasChunk(msg.id)
-                if (fresh) storage.putChunk(msg.id, data)
                 val waiters = mutex.withLock { chunkRequests.remove(msg.id); chunkWaiters.remove(msg.id) }.orEmpty()
+                // Solo se guardan en disco los trozos de nuestras organizaciones; el resto solo se reenvía.
+                val fresh = msg.id in wantedChunks() && !storage.hasChunk(msg.id)
+                if (fresh) storage.putChunk(msg.id, data)
                 for (w in waiters) if (w !== from) runCatching { w.send(msg) }
                 if (fresh) _state.update { it.copy(chunkVersion = it.chunkVersion + 1) }
             }
@@ -678,23 +713,48 @@ class PolisNode(
         }
     }
 
-    /** Pide a los nodos conectados los trozos de archivos de mis organizaciones que aún no tengo. */
+    private suspend fun onTxData(from: SecureChannel, msg: Wire.TxData) {
+        val added = ArrayList<String>()
+        val missing = LinkedHashSet<String>()
+        var invalid = 0
+        withContext(Dispatchers.Default) {
+            for (w in msg.txs.take(200)) {
+                val tx = Tx.parse(w)
+                if (tx == null) { invalid++; continue }
+                when (val res = mutex.withLock { tangle.add(tx) }) {
+                    is Tangle.AddResult.Added -> mutex.withLock {
+                        for (id in res.ids) tangle[id]?.let { storage.appendTx(it.wire()) }
+                        added += res.ids
+                    }
+                    is Tangle.AddResult.MissingParents -> missing += res.missing
+                    Tangle.AddResult.Invalid -> invalid++
+                    Tangle.AddResult.Duplicate -> Unit
+                }
+            }
+        }
+        // Quien envía basura o inunda con transacciones queda vetado un tiempo.
+        val withinLimit = added.isEmpty() || channelsLock.withLock { limiters[from]?.second?.tryTake(added.size.toDouble()) ?: false }
+        if (invalid > 5 || !withinLimit) { ban(from); return }
+        if (missing.isNotEmpty()) from.send(Wire.GetTx(missing.take(200)))
+        if (added.isNotEmpty()) {
+            recompute()
+            broadcast(Wire.Tips(added.takeLast(200)), except = from)
+            requestMissingChunks()
+            scope.launch { maintain() }
+        }
+    }
+
+    /** Pide a los nodos conectados los trozos legítimos de mis organizaciones que aún no tengo. */
     private suspend fun requestMissingChunks() {
-        val myOrgs = state.value.orgs.keys
-        if (myOrgs.isEmpty()) return
         val now = nowMillis()
         val wanted = mutex.withLock {
-            val ids = tangle.all().asSequence()
-                .filter { it.kind == TxKind.MSG }
-                .mapNotNull { runCatching { PolisJson.decodeFromString(OrgMsg.serializer(), it.body) }.getOrNull() }
-                .filter { it.orgId in myOrgs }
-                .flatMap { it.chunks.asSequence() }
+            val ids = wantedChunks().asSequence()
                 .filter { !storage.hasChunk(it) && (chunkRequests[it] ?: 0L) + CHUNK_RETRY_MS < now }
-                .distinct().take(64).toList()
+                .take(64).toList()
             ids.forEach { chunkRequests[it] = now }
             ids
         }
-        if (wanted.isNotEmpty()) wanted.chunked(16).forEach { broadcast(Wire.GetChunk(it)) }
+        wanted.chunked(16).forEach { broadcast(Wire.GetChunk(it)) }
     }
 
     // ------------------------------------------------------------------ mantenimiento automático
@@ -710,20 +770,26 @@ class PolisNode(
     /**
      * Tareas que el propio nodo hace solo:
      * - registrar mi clave de voto en cada organización;
+     * - cerrar con recuento fijado las votaciones que convoqué al llegar su plazo
+     *   (o, si quien convocó no lo hace, la administración pasado un margen);
      * - (administración/tesorería) crear la clave de finanzas, entregarla a quien
      *   tenga permiso de ver la contabilidad y rotarla cuando alguien lo pierde.
      */
     private suspend fun maintain() {
         if (!maintaining.tryLock()) return
         try {
-            val me = identity ?: return
+            val my = identity?.signPub ?: return
+            val now = nowMillis()
             for (org in state.value.orgs.values) {
-                val my = me.signPub
                 if (!org.isMember(my)) continue
                 runCatching {
                     if (org.voteKeys[my] == null && attempt("vk:${org.orgId}")) {
-                        val vk = voteKey(org.orgId)
-                        sendAction(org.orgId, OrgAction.VoteKey(vk.public.b64()))
+                        sendAction(org.orgId, OrgAction.VoteKey(voteKey(org.orgId).public.b64()))
+                    }
+                    for (p in org.polls) {
+                        if (p.closedManually || now <= p.closesAt) continue
+                        val creatorGone = !org.isMember(p.creator) || now > p.closesAt + CLOSE_GRACE_MS
+                        if ((p.creator == my || (org.isAdmin(my) && creatorGone)) && attempt("close:${p.id}")) closePoll(org.orgId, p.id)
                     }
                     if (org.isAdmin(my) || org.can(my, Perm.EDIT_ACCOUNTS)) maintainFinance(org)
                 }
@@ -734,63 +800,73 @@ class PolisNode(
     }
 
     private suspend fun maintainFinance(org: OrgView) {
-        val me = requireIdentity()
+        val my = requireIdentity().signPub
         val readers = org.financeReaders()
         val epoch = org.financeEpoch
         if (epoch == null) {
-            if (org.isAdmin(me.signPub) && attempt("fin0:${org.orgId}")) createFinanceEpoch(org, 0, readers)
+            if (org.isAdmin(my) && attempt("fin0:${org.orgId}")) createFinanceEpoch(org, 0, readers)
             return
         }
-        val myKeys = me.orgKeys[org.orgId]?.financeKeys?.get(epoch) ?: return
-        if (myKeys.isEmpty()) return
+        val key = org.validFinanceKeys[epoch]?.firstOrNull() ?: return
         val granted = org.financeAccess[epoch].orEmpty()
-        val revoked = granted - readers
-        if (revoked.isNotEmpty()) {
-            if (org.isAdmin(me.signPub) && attempt("finrot:${org.orgId}:$epoch")) createFinanceEpoch(org, epoch + 1, readers)
+        if ((granted - readers).isNotEmpty()) {
+            if (org.isAdmin(my) && attempt("finrot:${org.orgId}:$epoch")) createFinanceEpoch(org, epoch + 1, readers)
             return
         }
         val missing = readers - granted
         if (missing.isNotEmpty() && attempt("fingrant:${org.orgId}:$epoch:${missing.sorted().joinToString()}")) {
             publishGrant(org.orgId, epoch, missing.mapNotNull { org.members[it]?.boxPub?.takeIf { b -> b.isNotBlank() } }, GrantScope.FINANCE)
-            sendAction(org.orgId, OrgAction.FinanceAccess(epoch, missing.toList()))
+            sendAction(org.orgId, OrgAction.FinanceAccess(epoch, missing.toList(), keyCommit(key)))
         }
     }
 
     private suspend fun createFinanceEpoch(org: OrgView, epoch: Int, readers: Set<String>) {
-        mutex.withLock {
-            val id = requireIdentity()
-            val k = id.orgKeys[org.orgId] ?: return
-            identity = id.withOrgKeys(org.orgId, k.copy(financeKeys = OrgKeys.mergeMaps(k.financeKeys, mapOf(epoch to listOf(Crypto.randomBytes(32).b64())))))
-            saveIdentity()
-        }
+        val key = Crypto.randomBytes(32).b64()
+        // Primero el compromiso (para que la clave sea aceptada) y después el reparto.
+        sendAction(org.orgId, OrgAction.FinanceAccess(epoch, readers.toList(), keyCommit(key)))
+        updateKeys(org.orgId) { it.copy(financeKeys = OrgKeys.mergeMaps(it.financeKeys, mapOf(epoch to listOf(key)))) }
+        recompute()
         publishGrant(org.orgId, epoch, readers.mapNotNull { org.members[it]?.boxPub?.takeIf { b -> b.isNotBlank() } }, GrantScope.FINANCE)
-        sendAction(org.orgId, OrgAction.FinanceAccess(epoch, readers.toList()))
     }
 
     // ------------------------------------------------------------------ publicación
 
     private fun orgOrFail(orgId: String): OrgView = state.value.orgs[orgId] ?: error("Organización no disponible")
 
-    private suspend fun sendAction(orgId: String, action: OrgAction, chunks: List<Pair<String, ByteArray>> = emptyList()) {
-        val me = requireIdentity()
-        val keys = mutex.withLock { requireIdentity().orgKeys[orgId] } ?: error("No tienes las claves de esta organización")
-        val epoch = keys.currentEpoch
-        val key = keys.keys[epoch]?.firstOrNull()?.unb64() ?: error("Clave no disponible")
-        val p = pseudonym(orgId)
-        val inner = InnerMsg(me.signPub, action, me.sign(InnerMsg.signingBytes(orgId, p.public.b64(), action)))
-        val ct = SecretBox.seal(key, PolisJson.encodeToString(InnerMsg.serializer(), inner).utf8(), orgId.utf8())
-        val body = OrgMsg(orgId, epoch, ct.b64(), chunks.map { it.first })
-        publish(p, TxKind.MSG, PolisJson.encodeToString(OrgMsg.serializer(), body), chunks)
+    /** Clave vigente comprobada (epoch más alto cuyo compromiso es legítimo). */
+    private fun currentKey(org: OrgView): Pair<Int, ByteArray> {
+        val epoch = org.validKeys.keys.maxOrNull() ?: error("No tienes las claves de esta organización")
+        return epoch to org.validKeys.getValue(epoch).first().unb64()
     }
 
-    private suspend fun publishGrant(orgId: String, epoch: Int, recipients: List<String>, scope: String = GrantScope.ORG) {
+    /**
+     * Publica una acción cifrada con la clave vigente. [bootstrap] solo para el acto fundacional,
+     * cuando la organización aún no tiene estado y se usa la clave local del epoch 0.
+     */
+    private suspend fun sendAction(orgId: String, action: OrgAction, chunks: List<Pair<String, ByteArray>> = emptyList(), bootstrap: Boolean = false) {
+        val me = requireIdentity()
+        val (epoch, key) = if (bootstrap) {
+            0 to (me.orgKeys[orgId]?.keys?.get(0)?.firstOrNull()?.unb64() ?: error("Sin clave inicial"))
+        } else currentKey(orgOrFail(orgId))
+        val p = pseudonym(orgId)
+        val inner = InnerMsg(me.signPub, action, me.sign(InnerMsg.signingBytes(orgId, p.public.b64(), action)))
+        val ct = SecretBox.seal(key, encodeJson(InnerMsg.serializer(), inner).utf8(), orgId.utf8())
+        publish(p, TxKind.MSG, encodeJson(OrgMsg.serializer(), OrgMsg(orgId, epoch, ct.b64(), chunks.map { it.first })), chunks)
+    }
+
+    private suspend fun publishGrant(orgId: String, epoch: Int, recipients: List<String>, scope: String = GrantScope.ORG, keysOverride: OrgKeys? = null) {
         if (recipients.isEmpty()) return
-        val keys = mutex.withLock { requireIdentity().orgKeys[orgId] } ?: error("Sin claves de la organización")
-        val km = if (scope == GrantScope.FINANCE) KeyMaterial(orgId, "", "", keys.financeKeys, scope)
-        else KeyMaterial(orgId, keys.orgBoxPriv, keys.orgBoxPub, keys.keys, scope)
-        val material = PolisJson.encodeToString(KeyMaterial.serializer(), km).utf8()
+        val km = if (keysOverride != null) {
+            KeyMaterial(orgId, keysOverride.orgBoxPriv, keysOverride.orgBoxPub, keysOverride.keys, scope)
+        } else {
+            val org = orgOrFail(orgId)
+            // Solo se reparten claves comprobadas, nunca candidatas recibidas sin verificar.
+            if (scope == GrantScope.FINANCE) KeyMaterial(orgId, "", "", org.validFinanceKeys, scope)
+            else KeyMaterial(orgId, org.validOrgBoxPriv, if (org.validOrgBoxPriv.isBlank()) "" else org.orgBoxPub, org.validKeys, scope)
+        }
+        val material = encodeJson(KeyMaterial.serializer(), km).utf8()
         val boxes = recipients.distinct().map { SealedBox.seal(it.unb64(), material).b64() }
-        publish(pseudonym(orgId), TxKind.GRANT, PolisJson.encodeToString(KeyGrant.serializer(), KeyGrant(orgId, epoch, boxes.shuffled(), scope)))
+        publish(pseudonym(orgId), TxKind.GRANT, encodeJson(KeyGrant.serializer(), KeyGrant(orgId, epoch, boxes.shuffled(), scope)))
     }
 
     private suspend fun publish(signer: KeyPair, kind: String, body: String, chunks: List<Pair<String, ByteArray>> = emptyList()): Tx {
@@ -810,24 +886,32 @@ class PolisNode(
 
     private suspend fun recompute() {
         val (ordered, me, count) = mutex.withLock { Triple(tangle.ordered(), identity, tangle.size) }
-        val result = withContext(Dispatchers.Default) {
+        val (reg, orgs) = withContext(Dispatchers.Default) {
             val reg = StateBuilder.registry(ordered)
-            if (me == null) return@withContext Triple(reg, emptyMap<String, OrgView>(), null)
-            val keys = StateBuilder.collectKeys(ordered, me)
-            val orgs = keys.keys.mapNotNull { id -> StateBuilder.org(ordered, reg, id, keys[id])?.let { id to it } }.toMap()
-            Triple(reg, orgs, keys)
+            if (me == null) return@withContext reg to emptyMap<String, OrgView>()
+            val candidates = StateBuilder.collectKeys(ordered, me, reg)
+            reg to candidates.keys.mapNotNull { id -> StateBuilder.org(ordered, reg, id, candidates[id])?.let { id to it } }.toMap()
         }
-        val (reg, orgs, keys) = result
         val updatedIdentity = mutex.withLock {
             val id = identity
-            if (id != null && keys != null && keys != id.orgKeys) {
-                val admitted = keys.keys.filter { orgs[it]?.isMember(id.signPub) == true }.toSet()
-                identity = id.copy(
-                    orgKeys = keys,
+            if (id != null) {
+                // Solo se guardan claves comprobadas; las candidatas se recalculan siempre desde el tangle.
+                val verified = id.orgKeys + orgs.mapValues { (orgId, v) ->
+                    val local = id.orgKeys[orgId]
+                    OrgKeys(
+                        v.validOrgBoxPriv.ifBlank { local?.orgBoxPriv.orEmpty() },
+                        if (v.validOrgBoxPriv.isBlank()) local?.orgBoxPub.orEmpty() else v.orgBoxPub,
+                        OrgKeys.mergeMaps(local?.keys.orEmpty(), v.validKeys),
+                        OrgKeys.mergeMaps(local?.financeKeys.orEmpty(), v.validFinanceKeys),
+                    )
+                }
+                val admitted = orgs.filterValues { it.isMember(id.signPub) }.keys
+                val updated = id.copy(
+                    orgKeys = verified,
                     requested = id.requested.filterKeys { it !in admitted },
                     requestedTokens = id.requestedTokens.filterKeys { it !in admitted },
                 )
-                saveIdentity()
+                if (updated != id) { identity = updated; saveIdentity() }
             }
             identity
         }

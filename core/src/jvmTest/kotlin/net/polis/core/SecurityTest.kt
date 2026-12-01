@@ -1,0 +1,192 @@
+package net.polis.core
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Cada test reproduce un ataque concreto contra el estado y comprueba que no tiene efecto.
+ * Se construyen las transacciones a mano, como haría un atacante con un cliente modificado.
+ */
+class SecurityTest {
+    private class Sim {
+        val txs = ArrayList<Tx>()
+        fun add(signer: KeyPair, kind: String, body: String, time: Long? = null, parents: List<String>? = null): Tx {
+            val p = parents ?: listOfNotNull(txs.lastOrNull()?.id())
+            return Tx.create(signer, p, kind, body, time ?: nowMillis()).also { txs += it }
+        }
+        fun ordered() = Tangle().apply { txs.forEach { add(it) } }.ordered()
+    }
+
+    private class Founding(
+        val sim: Sim, val orgId: String, val key0: String, val orgBox: KeyPair,
+        val founder: KeyPair, val founderPseudo: KeyPair, val founderBox: KeyPair,
+    )
+
+    private val editor = Role("editor", "Editor", 50, setOf(Perm.READ, Perm.POST, Perm.MANAGE_ROLES, Perm.VOTE))
+    private val member = Role("miembro", "Miembro", 10, setOf(Perm.READ, Perm.POST, Perm.VOTE))
+    private val boss = Role("presi", "Presidencia", 100, Perm.entries.toSet())
+
+    private fun msg(sim: Sim, f: Founding, who: KeyPair, pseudo: KeyPair, action: OrgAction, key: String = f.key0, epoch: Int = 0, time: Long? = null): Tx {
+        val inner = InnerMsg(who.public.b64(), action, Crypto.ed25519Sign(who.private, InnerMsg.signingBytes(f.orgId, pseudo.public.b64(), action)).b64())
+        val ct = SecretBox.seal(key.unb64(), encodeJson(InnerMsg.serializer(), inner).utf8(), f.orgId.utf8())
+        return sim.add(pseudo, TxKind.MSG, encodeJson(OrgMsg.serializer(), OrgMsg(f.orgId, epoch, ct.b64())), time)
+    }
+
+    private fun found(name: String = "partido"): Founding {
+        val sim = Sim()
+        val founder = Crypto.ed25519KeyPair()
+        val founderBox = Crypto.x25519KeyPair()
+        sim.add(founder, TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser("fundadora", founderBox.public.b64())))
+        val pseudo = Crypto.ed25519KeyPair()
+        val orgBox = Crypto.x25519KeyPair()
+        val key0 = Crypto.randomBytes(32).b64()
+        val salt = Crypto.randomBytes(16).b64()
+        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), salt)
+        sim.add(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(), CreateOrg(orgId, name, orgBox.public.b64(), salt, keyCommit(key0))))
+        val f = Founding(sim, orgId, key0, orgBox, founder, pseudo, founderBox)
+        msg(sim, f, founder, pseudo, OrgAction.Found("", listOf(boss, editor, member), "presi"))
+        return f
+    }
+
+    private fun keysOf(f: Founding) = OrgKeys(f.orgBox.private.b64(), f.orgBox.public.b64(), mapOf(0 to listOf(f.key0)))
+
+    private fun view(f: Founding, keys: OrgKeys = keysOf(f)): OrgView? {
+        val ordered = f.sim.ordered()
+        return StateBuilder.org(ordered, StateBuilder.registry(ordered), f.orgId, keys)
+    }
+
+    @Test
+    fun cannotHijackOrganizationWithSameIdOrBackdatedName() {
+        val f = found()
+        val attacker = Crypto.ed25519KeyPair()
+        val fakeBox = Crypto.x25519KeyPair()
+        // Mismo orgId, fecha anterior y su propia clave: el registro lo rechaza (el id no se deriva de su clave).
+        f.sim.add(attacker, TxKind.ORG, encodeJson(CreateOrg.serializer(),
+            CreateOrg(f.orgId, "partido", fakeBox.public.b64(), "x", keyCommit(Crypto.randomBytes(32).b64()))), time = 1, parents = emptyList())
+        // Mismo nombre con otro id y fecha anterior: se acepta, pero no desplaza a la original.
+        val salt = "s"
+        f.sim.add(attacker, TxKind.ORG, encodeJson(CreateOrg.serializer(),
+            CreateOrg(CreateOrg.deriveId(attacker.public.b64(), fakeBox.public.b64(), salt), "partido", fakeBox.public.b64(), salt,
+                keyCommit(Crypto.randomBytes(32).b64()))), time = 2, parents = emptyList())
+        val reg = StateBuilder.registry(f.sim.ordered())
+        assertEquals(f.orgBox.public.b64(), reg.orgs[f.orgId]!!.orgBoxPub)
+        assertEquals(2, reg.orgNames["partido"]!!.size)
+        assertTrue(reg.orgs[f.orgId]!!.display.startsWith("partido·"), "Con nombres repetidos se distinguen por huella")
+        val v = view(f)!!
+        assertEquals(f.founder.public.b64(), v.founder)
+    }
+
+    @Test
+    fun cannotStealHandleByBackdating() {
+        val f = found()
+        val attacker = Crypto.ed25519KeyPair()
+        f.sim.add(attacker, TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser("fundadora", Crypto.x25519KeyPair().public.b64())),
+            time = 1, parents = emptyList())
+        val reg = StateBuilder.registry(f.sim.ordered())
+        val legit = reg.handleOf(f.founder.public.b64())
+        val fake = reg.handleOf(attacker.public.b64())
+        assertNotEquals(legit, fake)
+        assertTrue(legit.startsWith("fundadora·") && fake.startsWith("fundadora·"))
+    }
+
+    @Test
+    fun injectedKeysAreIgnored() {
+        val f = found()
+        val attacker = Crypto.ed25519KeyPair()
+        val fakeBox = Crypto.x25519KeyPair()
+        val fakeKey = Crypto.randomBytes(32).b64()
+        // El atacante sella para la fundadora una "clave nueva" de epoch 7 y una clave de organización falsa.
+        val material = KeyMaterial(f.orgId, fakeBox.private.b64(), fakeBox.public.b64(), mapOf(7 to listOf(fakeKey)))
+        val box = SealedBox.seal(f.founderBox.public, encodeJson(KeyMaterial.serializer(), material).utf8()).b64()
+        f.sim.add(attacker, TxKind.GRANT, encodeJson(KeyGrant.serializer(), KeyGrant(f.orgId, 7, listOf(box))))
+        val me = Identity("fundadora", f.founder.private.b64(), f.founder.public.b64(), f.founderBox.private.b64(), f.founderBox.public.b64(),
+            orgKeys = mapOf(f.orgId to OrgKeys("", "", mapOf(0 to listOf(f.key0)))))
+        val ordered = f.sim.ordered()
+        val reg = StateBuilder.registry(ordered)
+        val candidates = StateBuilder.collectKeys(ordered, me, reg)
+        assertTrue(fakeKey in candidates[f.orgId]!!.keys[7].orEmpty(), "La clave falsa llega como candidata…")
+        val v = StateBuilder.org(ordered, reg, f.orgId, candidates[f.orgId])!!
+        assertEquals(0, v.currentEpoch, "…pero no se usa: no hay compromiso legítimo para ella")
+        assertNull(v.validKeys[7])
+        assertEquals("", v.validOrgBoxPriv)
+        assertEquals("", candidates[f.orgId]!!.orgBoxPriv, "La clave de organización falsa no coincide con la registrada")
+    }
+
+    @Test
+    fun legitimateRotationIsAccepted() {
+        val f = found()
+        val key1 = Crypto.randomBytes(32).b64()
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.NewEpoch(1, keyCommit(key1)))
+        val v = view(f, keysOf(f).copy(keys = mapOf(0 to listOf(f.key0), 1 to listOf(key1))))!!
+        assertEquals(1, v.currentEpoch)
+        // Un no-miembro no puede anunciar una rotación aunque conozca la clave antigua.
+        val outsider = Crypto.ed25519KeyPair()
+        val key2 = Crypto.randomBytes(32).b64()
+        msg(f.sim, f, outsider, Crypto.ed25519KeyPair(), OrgAction.NewEpoch(2, keyCommit(key2)), key = key1, epoch = 1)
+        val v2 = view(f, keysOf(f).copy(keys = mapOf(0 to listOf(f.key0), 1 to listOf(key1), 2 to listOf(key2))))!!
+        assertEquals(1, v2.currentEpoch)
+    }
+
+    @Test
+    fun roleEscalationIsBlocked() {
+        val f = found()
+        val m = Crypto.ed25519KeyPair()
+        val mPseudo = Crypto.ed25519KeyPair()
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "editor"))
+        // Un editor (rango 50) con permiso de definir cargos intenta:
+        msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("tesorero", "Tesorero", 40, setOf(Perm.EDIT_ACCOUNTS))))   // dar un permiso que no tiene
+        msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("presi", "Presidencia", 1, setOf(Perm.READ))))           // rebajar un cargo superior
+        msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("jefe", "Jefe", 60, setOf(Perm.POST))))                  // crear uno por encima del suyo
+        msg(f.sim, f, m, mPseudo, OrgAction.SetRole(m.public.b64(), "presi"))                                       // ascenderse
+        msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("ayudante", "Ayudante", 40, setOf(Perm.POST))))          // legítimo
+        val v = view(f)!!
+        assertNull(v.roles["tesorero"])
+        assertEquals(100, v.roles["presi"]!!.rank)
+        assertNull(v.roles["jefe"])
+        assertEquals("editor", v.members[m.public.b64()]!!.roleId)
+        assertNotNull(v.roles["ayudante"])
+    }
+
+    @Test
+    fun voteKeyCannotBeCopiedAndExcludedBallotIsDetectable() {
+        val f = found()
+        val m = Crypto.ed25519KeyPair()
+        val mPseudo = Crypto.ed25519KeyPair()
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "miembro"))
+        val fk = Ring.keyPair().public.b64()
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.VoteKey(fk))
+        msg(f.sim, f, m, mPseudo, OrgAction.VoteKey(fk))
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.CreatePoll("p1", "¿Sí?", "", listOf("Sí", "No"), 1, false, nowMillis() + 3600_000, 0))
+        msg(f.sim, f, m, mPseudo, OrgAction.Vote("p1", listOf(0)))
+        // Quien cierra deja fuera el voto de m.
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.ClosePoll("p1", emptyList()))
+        msg(f.sim, f, m, mPseudo, OrgAction.Vote("p1", listOf(1)))   // tras el cierre: no cuenta
+        val v = view(f)!!
+        assertNull(v.voteKeys[m.public.b64()], "Una clave de voto ajena no se puede registrar")
+        val p = v.polls.single()
+        assertTrue(p.finalized)
+        assertFalse(m.public.b64() in p.counted!!, "El voto excluido no figura en el recuento: el votante lo detecta")
+        assertEquals(listOf(0, 0), p.tallies)
+        assertEquals(listOf(0), p.votes[m.public.b64()], "Los votos posteriores al cierre se ignoran")
+    }
+
+    @Test
+    fun oversizedAttachmentsAreRejected() {
+        val f = found()
+        val chunks = List(400) { Crypto.randomBytes(32).hex() }
+        val fake = FileRef("x.pdf", "application/pdf", 400L * Chunks.CHUNK_SIZE, Crypto.randomBytes(32).b64(), chunks, Crypto.randomBytes(32).hex())
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.CreateDebate("d1", "Mesa", ""))
+        val action = OrgAction.Post("d1", "mira", listOf(fake))
+        val inner = InnerMsg(f.founder.public.b64(), action, Crypto.ed25519Sign(f.founder.private, InnerMsg.signingBytes(f.orgId, f.founderPseudo.public.b64(), action)).b64())
+        val ct = SecretBox.seal(f.key0.unb64(), encodeJson(InnerMsg.serializer(), inner).utf8(), f.orgId.utf8())
+        f.sim.add(f.founderPseudo, TxKind.MSG, encodeJson(OrgMsg.serializer(), OrgMsg(f.orgId, 0, ct.b64(), chunks)))
+        val v = view(f)!!
+        assertTrue(v.debates.single().posts.isEmpty())
+        assertTrue(v.wantedChunks.isEmpty(), "No se descargan trozos de publicaciones rechazadas")
+    }
+}

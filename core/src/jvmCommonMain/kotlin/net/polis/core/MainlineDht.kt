@@ -45,7 +45,8 @@ class MainlineDht(
             if (b.size != 6) return@mapNotNull null
             val ip = InetAddress.getByAddress(b.copyOfRange(0, 4)).hostAddress ?: return@mapNotNull null
             val port = ((b[4].toInt() and 0xff) shl 8) or (b[5].toInt() and 0xff)
-            if (port == 0) null else PeerAddress(ip, port)
+            // La DHT es pública: no aceptamos que nos dirija hacia la red local.
+            if (port == 0 || Addresses.isLocal(ip)) null else PeerAddress(ip, port)
         }
 
         fun decodeCompactNodes(b: ByteArray): List<Pair<ByteArray, InetSocketAddress>> {
