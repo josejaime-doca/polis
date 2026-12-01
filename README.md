@@ -12,6 +12,9 @@ trozos de archivos cifrados, al estilo torrent.
   Registro de `@usuarios` y `#organizaciones` (gana el primero en el grafo).
 - **Organizaciones**: cargos con rango y permisos (preset político o genérico), color y logo propios.
   Cada miembro usa un seudónimo por organización; todo el contenido va cifrado y la clave rota al expulsar.
+- **Mensajes directos** entre personas, en la misma lista que las organizaciones: sellados para el destinatario
+  (con copia propia sellada), publicados por una clave de un solo uso (desde fuera no se sabe quién escribe a quién),
+  con adjuntos, solicitudes de desconocidos y bloqueo.
 - **Mesas de debate** con fotos (10 MB), documentos (25 MB) y vídeos cortos (40 MB) en trozos cifrados de 256 KB.
 - **Votaciones**: en cada una se elige voto **secreto** (firmas de anillo enlazables LSAG sobre P-256: prueban
   que el votante está en el censo sin revelar quién es e impiden votar dos veces) o **nominal**; opciones

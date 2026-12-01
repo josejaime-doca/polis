@@ -14,6 +14,8 @@
 | Saber qué ha votado alguien (voto secreto) | Firmas de anillo enlazables (LSAG, P-256) y autor de un solo uso por papeleta. |
 | Votar dos veces | La imagen de clave de cada votante es única por votación. |
 | Excluir papeletas al cerrar | El cierre fija la lista de papeletas contadas; cada votante comprueba que la suya está y la app avisa si no. |
+| Leer o rastrear mensajes directos | Cada mensaje va en dos cajas selladas anónimas (destinatario y copia propia), firmado dentro por el remitente y publicado con una clave de un solo uso: desde fuera no se ve ni quién ni a quién. |
+| Spam de desconocidos | Los mensajes de quien no es contacto ni comparte organización llegan como solicitud; se puede bloquear. |
 | Ver la contabilidad sin permiso | Clave de finanzas aparte, solo para quien puede ver las cuentas; rota cuando alguien pierde el permiso. |
 | Ver quién se conecta con quién | Las identidades viajan cifradas dentro del canal. El anuncio en la red local usa un identificador aleatorio y se desactiva con Tor. |
 | Revelar la IP | Tor activado por defecto: solo conexiones a `.onion`; sin DHT ni UPnP. |
@@ -24,6 +26,8 @@
 | Extraer datos por USB | Las releases son compilaciones no depurables. |
 
 ## Límites conocidos
+
+- **Sin secreto hacia delante** en mensajes y organizaciones: si alguien robase hoy tus claves privadas, podría leer lo que ya tenga guardado de antes (por eso las claves van protegidas con el Keystore y el bloqueo).
 
 - **Censura por quien cierra una votación**: puede excluir papeletas, pero cada votante afectado lo detecta y la app lo avisa. No puede cambiar el sentido de un voto.
 - **Fecha de las transacciones**: la pone su autor. Por eso el cierre de una votación lo fija quien la convocó (o la administración), no el reloj.
