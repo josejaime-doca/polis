@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class MainlineDht(
     private val bootstrap: List<Pair<String, Int>> = DEFAULT_BOOTSTRAP,
-) : Rendezvous {
+) : Rendezvous, Directory {
     companion object {
         val DEFAULT_BOOTSTRAP = listOf(
             "router.bittorrent.com" to 6881,
@@ -128,7 +128,20 @@ class MainlineDht(
 
     private class Lookup(val peers: Set<PeerAddress>, val closest: List<Node>)
 
-    private suspend fun iterativeGetPeers(target: ByteArray): Lookup = withContext(Dispatchers.IO) {
+    private suspend fun iterativeGetPeers(target: ByteArray): Lookup {
+        val peers = LinkedHashSet<PeerAddress>()
+        val closest = iterative(target, "get_peers", mapOf("info_hash" to target)) { r ->
+            (r["values"] as? List<*>)?.let { synchronized(peers) { peers += decodeCompactPeers(it) } }
+        }
+        return Lookup(peers, closest)
+    }
+
+    /**
+     * Búsqueda iterativa genérica hacia [target] (get_peers o get de BEP 44). Devuelve los nodos
+     * que respondieron, del más cercano al más lejano, con su token para escribir después.
+     */
+    private suspend fun iterative(target: ByteArray, q: String, args: Map<String, Any>, onResponse: (Map<String, Any>) -> Unit): List<Node> =
+        withContext(Dispatchers.IO) {
         val seeds = lastGoodNodes.ifEmpty {
             bootstrap.flatMap { (h, p) ->
                 runCatching { InetAddress.getAllByName(h).filter { it.address.size == 4 }.map { InetSocketAddress(it, p) } }.getOrDefault(emptyList())
@@ -138,7 +151,6 @@ class MainlineDht(
         seeds.forEach { candidates[it.toString()] = Node(null, it) }
         val queried = HashSet<String>()
         val responded = ArrayList<Node>()
-        val peers = LinkedHashSet<PeerAddress>()
         repeat(MAX_ROUNDS) {
             val batch = candidates.values
                 .filter { it.addr.toString() !in queried }
@@ -146,12 +158,12 @@ class MainlineDht(
                 .take(ALPHA)
             if (batch.isEmpty()) return@repeat
             batch.forEach { queried += it.addr.toString() }
-            val results = batch.map { n -> async { n to query(n.addr, "get_peers", mapOf("info_hash" to target)) } }.awaitAll()
+            val results = batch.map { n -> async { n to query(n.addr, q, args) } }.awaitAll()
             for ((n, r) in results) {
                 if (r == null) continue
                 val withId = Node(r["id"] as? ByteArray ?: n.id, n.addr).also { it.token = r["token"] as? ByteArray }
                 responded += withId
-                (r["values"] as? List<*>)?.let { peers += decodeCompactPeers(it) }
+                runCatching { onResponse(r) }
                 (r["nodes"] as? ByteArray)?.let { nodes ->
                     for ((id, addr) in decodeCompactNodes(nodes)) {
                         val key = addr.toString()
@@ -161,15 +173,14 @@ class MainlineDht(
             }
             // Terminamos cuando los K más cercanos ya han respondido.
             val closest = candidates.values.sortedWith(compareBy(byteComparator) { distance(it.id, target) }).take(K)
-            if (closest.all { it.addr.toString() in queried }) return@withContext finish(peers, responded, target)
+            if (closest.all { it.addr.toString() in queried }) return@withContext finish(responded, target)
         }
-        finish(peers, responded, target)
+        finish(responded, target)
     }
 
-    private fun finish(peers: Set<PeerAddress>, responded: List<Node>, target: ByteArray): Lookup {
-        val closest = responded.filter { it.id != null }.sortedWith(compareBy(byteComparator) { distance(it.id, target) })
+    private fun finish(responded: List<Node>, target: ByteArray): List<Node> {
         if (responded.isNotEmpty()) lastGoodNodes = responded.shuffled().take(16).map { it.addr }
-        return Lookup(peers, closest)
+        return responded.filter { it.id != null }.sortedWith(compareBy(byteComparator) { distance(it.id, target) })
     }
 
     private val lastLookup = ConcurrentHashMap<String, Lookup>()
@@ -190,6 +201,53 @@ class MainlineDht(
                 }
             }.awaitAll()
         }
+    }
+
+    // ---------------------------------------------------------------- tablón de entrada (BEP 44)
+
+    /** Lee las casillas indicadas del tablón: valores firmados guardados en la DHT. */
+    override suspend fun read(slots: List<Int>): List<String> = withContext(Dispatchers.IO) {
+        slots.map { slot ->
+            async {
+                val salt = DirectoryBoard.salt(slot)
+                val target = Crypto.sha1(DirectoryBoard.publicKey + salt)
+                val found = ArrayList<String>()
+                iterative(target, "get", mapOf("target" to target)) { r ->
+                    val v = r["v"] as? ByteArray ?: return@iterative
+                    val seq = r["seq"] as? Long ?: return@iterative
+                    val sig = r["sig"] as? ByteArray ?: return@iterative
+                    val k = r["k"] as? ByteArray ?: return@iterative
+                    if (!k.contentEquals(DirectoryBoard.publicKey)) return@iterative
+                    // El valor está firmado: un nodo de la DHT no puede inventarlo.
+                    val signed = DirectoryBoard.signingBuffer(salt, seq, Bencode.encode(v))
+                    if (Crypto.ed25519Verify(k, signed, sig)) synchronized(found) { found += v.decodeToString() }
+                }
+                found
+            }
+        }.awaitAll().flatten().distinct()
+    }
+
+    /** Escribe un valor en una casilla al azar del tablón (sobrescribe lo que hubiera). */
+    override suspend fun write(value: String) = withContext(Dispatchers.IO) {
+        val slot = (0 until DirectoryBoard.SLOTS).random()
+        val salt = DirectoryBoard.salt(slot)
+        val target = Crypto.sha1(DirectoryBoard.publicKey + salt)
+        var maxSeq = 0L
+        val nodes = iterative(target, "get", mapOf("target" to target)) { r ->
+            (r["seq"] as? Long)?.let { if (it > maxSeq) maxSeq = it }
+        }
+        val v = value.encodeToByteArray()
+        require(v.size <= 900)
+        val seq = maxOf(maxSeq + 1, nowMillis() / 1000)
+        val sig = Crypto.ed25519Sign(DirectoryBoard.privateKey, DirectoryBoard.signingBuffer(salt, seq, Bencode.encode(v)))
+        nodes.filter { it.token != null }.take(K).map { n ->
+            async {
+                query(n.addr, "put", mapOf(
+                    "k" to DirectoryBoard.publicKey, "salt" to salt, "seq" to seq, "sig" to sig, "token" to n.token!!, "v" to v,
+                ))
+            }
+        }.awaitAll()
+        Unit
     }
 
     override fun observedAddresses(): List<String> {

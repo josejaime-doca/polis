@@ -7,10 +7,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import java.io.DataInputStream
-import java.net.ServerSocket
-import java.net.Socket
-import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -21,38 +17,6 @@ import kotlin.test.assertTrue
  * Comprueba que, con el modo Tor activo, B conecta por .onion y no publica su IP.
  */
 class TorPathTest {
-    private class FakeTor(override val onionAddress: String?) : Anonymity {
-        override val enabled = true
-        override val status = "Tor activo (simulado)"
-    }
-
-    private fun fakeSocks(routes: Map<String, Int>): ServerSocket {
-        val server = ServerSocket(0)
-        thread(isDaemon = true) {
-            while (!server.isClosed) {
-                val client = runCatching { server.accept() }.getOrNull() ?: break
-                thread(isDaemon = true) {
-                    runCatching {
-                        val inp = DataInputStream(client.getInputStream())
-                        val out = client.getOutputStream()
-                        inp.readFully(ByteArray(3)); out.write(byteArrayOf(5, 0))
-                        val head = ByteArray(5).also { inp.readFully(it) }
-                        val host = ByteArray(head[4].toInt()).also { inp.readFully(it) }.decodeToString()
-                        inp.readFully(ByteArray(2))
-                        val port = routes[host]
-                        if (port == null) { out.write(byteArrayOf(5, 4, 0, 1, 0, 0, 0, 0, 0, 0)); client.close(); return@runCatching }
-                        val target = Socket("127.0.0.1", port)
-                        out.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
-                        thread(isDaemon = true) { runCatching { client.getInputStream().copyTo(target.getOutputStream()) } }
-                        runCatching { target.getInputStream().copyTo(out) }
-                    }
-                    runCatching { client.close() }
-                }
-            }
-        }
-        return server
-    }
-
     @Test
     fun connectsThroughOnionAndHidesIp() = runBlocking {
         withTimeout(120_000) {

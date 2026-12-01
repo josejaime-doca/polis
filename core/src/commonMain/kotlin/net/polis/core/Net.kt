@@ -95,6 +95,43 @@ object Addresses {
     }
 }
 
+/**
+ * Tablón de entrada público para que dos nodos que no se conocen se encuentren sin servidores:
+ * casillas en la DHT pública de BitTorrent (BEP 44) donde cada nodo deja su dirección .onion.
+ */
+interface Directory {
+    suspend fun read(slots: List<Int>): List<String>
+    suspend fun write(value: String)
+}
+
+/**
+ * Parámetros del tablón. Su clave de firma es pública a propósito (cualquier nodo Polis debe
+ * poder escribir); por eso lo escrito solo sirve como pista: se comprueba al conectar.
+ */
+object DirectoryBoard {
+    const val SLOTS = 32
+    const val VERSION = "p3"
+    val privateKey: ByteArray = Crypto.sha256("polis-tablon-de-entrada-v3".utf8())
+    val publicKey: ByteArray by lazy { Crypto.ed25519PublicOf(privateKey) }
+
+    fun salt(slot: Int): ByteArray = "polis3-$slot".utf8()
+
+    /** Texto firmado según BEP 44: "4:salt<len>:<salt>3:seqi<seq>e1:v<bencode(v)>". */
+    fun signingBuffer(salt: ByteArray, seq: Long, bencodedValue: ByteArray): ByteArray =
+        "4:salt${salt.size}:".utf8() + salt + "3:seqi${seq}e1:v".utf8() + bencodedValue
+
+    fun entry(address: String, now: Long = nowMillis()): String = "$VERSION|$address|${now / 1000}"
+
+    /** Dirección de una entrada si es válida y reciente (menos de 7 días). */
+    fun parse(entry: String, now: Long = nowMillis()): String? {
+        val parts = entry.split('|')
+        if (parts.size != 3 || parts[0] != VERSION) return null
+        val t = parts[2].toLongOrNull() ?: return null
+        if (now / 1000 - t > 7 * 86_400 || t > now / 1000 + 600) return null
+        return parts[1].takeIf { PeerAddress.parse(it) != null }
+    }
+}
+
 /** Apertura automática de puerto en el router (UPnP). Devuelve la dirección pública abierta. */
 interface PortMapper {
     suspend fun map(port: Int): PeerAddress?

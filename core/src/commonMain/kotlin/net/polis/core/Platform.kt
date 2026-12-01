@@ -17,6 +17,9 @@ class KeyPair(val private: ByteArray, val public: ByteArray)
 expect object Crypto {
     fun randomBytes(n: Int): ByteArray
     fun sha256(data: ByteArray): ByteArray
+    /** Solo para la DHT de BitTorrent (BEP 44), que identifica los valores con SHA-1. */
+    fun sha1(data: ByteArray): ByteArray
+    fun ed25519PublicOf(privateKey: ByteArray): ByteArray
     fun ed25519KeyPair(): KeyPair
     fun ed25519Sign(privateKey: ByteArray, message: ByteArray): ByteArray
     fun ed25519Verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean

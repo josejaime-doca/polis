@@ -2,6 +2,7 @@ package net.polis.core
 
 import org.bouncycastle.crypto.InvalidCipherTextException
 import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.digests.SHA1Digest
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.generators.SCrypt
@@ -35,6 +36,14 @@ actual object Crypto {
         d.update(data, 0, data.size)
         return ByteArray(32).also { d.doFinal(it, 0) }
     }
+
+    actual fun sha1(data: ByteArray): ByteArray {
+        val d = SHA1Digest()
+        d.update(data, 0, data.size)
+        return ByteArray(20).also { d.doFinal(it, 0) }
+    }
+
+    actual fun ed25519PublicOf(privateKey: ByteArray): ByteArray = Ed25519PrivateKeyParameters(privateKey, 0).generatePublicKey().encoded
 
     actual fun ed25519KeyPair(): KeyPair {
         val priv = Ed25519PrivateKeyParameters(rng)

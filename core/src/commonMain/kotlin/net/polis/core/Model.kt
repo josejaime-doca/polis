@@ -285,3 +285,32 @@ data class SecretBallot(val pollId: String, val choices: List<Int>, val ring: Ri
         fun context(orgId: String, pollId: String) = "polis-poll|$orgId|$pollId".utf8()
     }
 }
+
+/**
+ * Código de contacto personal: identidad, claves públicas y direcciones donde encontrarte,
+ * firmado con tu clave de identidad. Permite escribir a alguien sin directorio ni organización.
+ */
+@Serializable
+data class ContactCard(
+    val identity: String,
+    val handle: String,
+    val boxPub: String,
+    val kemPub: String,
+    val peers: List<String>,
+    val sig: String = "",
+) {
+    fun signingBytes() = "polis-contact|$identity|$handle|$boxPub|${Crypto.sha256(kemPub.utf8()).hex()}|${peers.joinToString(",")}".utf8()
+
+    fun isValid(): Boolean = BoxPub.of(boxPub, kemPub) != null && Names.isValidHandle(handle) && peers.size <= 10 &&
+        runCatching { Crypto.ed25519Verify(identity.unb64(), signingBytes(), sig.unb64()) }.getOrDefault(false)
+
+    fun encode(): String = "polis-contacto1:" + encodeJson(serializer(), this).utf8().b64()
+
+    companion object {
+        fun decode(s: String): ContactCard? = runCatching {
+            val t = s.trim()
+            require(t.startsWith("polis-contacto1:"))
+            decodeOrNull(serializer(), t.removePrefix("polis-contacto1:").unb64().decodeToString())
+        }.getOrNull()?.takeIf { it.isValid() }
+    }
+}

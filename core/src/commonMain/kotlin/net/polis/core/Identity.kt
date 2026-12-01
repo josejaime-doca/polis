@@ -68,6 +68,8 @@ data class Identity(
     val blocked: Set<String> = emptySet(),
     /** Conversación -> hora del último mensaje leído. */
     val dmRead: Map<String, Long> = emptyMap(),
+    /** Códigos de contacto añadidos (claves para escribir aunque aún no se haya sincronizado el registro). */
+    val contactCards: Map<String, ContactCard> = emptyMap(),
 ) {
     val boxKeyPair: KeyPair get() = KeyPair(boxPriv.unb64(), boxPub.unb64())
     val boxKeys: BoxKeys get() = BoxKeys(boxKeyPair, kemPriv.unb64(), kemPub.unb64())

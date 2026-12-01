@@ -41,6 +41,7 @@ data class NodeState(
     /** IP pública vista por la DHT. */
     val observedIps: List<String> = emptyList(),
     val internetStatus: String = "",
+    val directoryStatus: String = "",
     val txCount: Int = 0,
     val chunkVersion: Int = 0,
     /** Últimos sucesos de red (conexiones, cierres, vetos), sin contenido de mensajes. */
@@ -64,6 +65,9 @@ class PolisNode(
     private val rendezvous: Rendezvous? = null,
     private val portMapper: PortMapper? = null,
     private val anonymity: Anonymity? = null,
+    private val directory: Directory? = null,
+    /** Descubrimiento global en el tablón público (DHT). Activado por defecto; el usuario puede apagarlo. */
+    private val globalDiscovery: () -> Boolean = { true },
 ) {
     companion object {
         private const val MAX_CHANNELS = 24
@@ -181,6 +185,7 @@ class PolisNode(
      */
     private suspend fun internetLoop() = coroutineScope {
         delay(3_000)
+        launch { directoryLoop() }
         while (true) {
             if (torOn) {
                 _state.update { it.copy(publicAddress = null, observedIps = emptyList(), internetStatus = anonymity?.status ?: "") }
@@ -215,6 +220,38 @@ class PolisNode(
             val wait = if (channelsLock.withLock { channels.size } == 0) 90_000L else 10 * 60_000L
             var waited = 0L
             while (waited < wait && !torOn) { delay(5_000); waited += 5_000 }
+        }
+    }
+
+    /**
+     * Tablón de entrada público: deja aquí la dirección .onion (o la pública abierta con UPnP sin Tor)
+     * y lee las de otros nodos para unirse a la red global. Solo toca la DHT si el usuario lo permite.
+     */
+    private suspend fun directoryLoop() = coroutineScope {
+        val dir = directory ?: return@coroutineScope
+        while (true) {
+            if (globalDiscovery() && identity != null) {
+                val mine = selfAddresses().firstOrNull { a -> PeerAddress.parse(a)?.let { Addresses.isOnion(it.host) || !Addresses.isLocal(it.host) } == true }
+                val slots = (0 until DirectoryBoard.SLOTS).shuffled().take(8)
+                val found = runCatching { dir.read(slots) }.getOrDefault(emptyList())
+                    .mapNotNull { DirectoryBoard.parse(it) }
+                    .filter { it != mine && allowed(it) }
+                    .distinct()
+                if (found.isNotEmpty()) {
+                    mutex.withLock {
+                        if (knownAddresses.size < 500) knownAddresses += found
+                        storage.savePeers(knownAddresses.toList())
+                    }
+                    found.shuffled().take(6).mapNotNull { PeerAddress.parse(it) }.forEach { a -> launch { dial(a) } }
+                }
+                if (mine != null) runCatching { dir.write(DirectoryBoard.entry(mine)) }
+                _state.update { it.copy(directoryStatus = "Tablón de entrada: ${found.size} nodos encontrados" + if (mine == null) " (aún sin dirección para anunciarse)" else "") }
+            } else {
+                _state.update { it.copy(directoryStatus = "Descubrimiento global desactivado") }
+            }
+            // Más a menudo mientras no hay nadie conectado o falta la dirección propia (Tor arrancando).
+            val alone = channelsLock.withLock { channels.isEmpty() }
+            delay(if (alone) 60_000 else 30 * 60_000)
         }
     }
 
@@ -569,8 +606,10 @@ class PolisNode(
         require(text.length <= DirectMessages.MAX_TEXT) { "Mensaje demasiado largo" }
         require(files.size <= DirectMessages.MAX_FILES) { "Como máximo ${DirectMessages.MAX_FILES} archivos por mensaje" }
         require(peer !in me.blocked) { "Has bloqueado a esta persona" }
-        val user = state.value.registry.users[peer] ?: error("Esa persona aún no está en la red que conoce tu móvil")
-        val peerBox = BoxPub.of(user.boxPub, user.kemPub) ?: error("@${user.display} usa una versión antigua de Polis sin cifrado poscuántico")
+        val user = state.value.registry.users[peer]
+        val card = me.contactCards[peer]
+        val peerBox = (user?.let { BoxPub.of(it.boxPub, it.kemPub) } ?: card?.let { BoxPub.of(it.boxPub, it.kemPub) })
+            ?: error(if (user == null) "Esa persona aún no está en la red que conoce tu móvil" else "@${user.display} usa una versión antigua de Polis")
         val encrypted = withContext(Dispatchers.Default) { files.map { Chunks.encrypt(it.name, it.mime, it.bytes) } }
         val inner = DmInner(me.signPub, peer, Crypto.randomBytes(12).hex(), text.trim(), encrypted.map { it.ref })
         val signed = encodeJson(DmInner.serializer(), inner.copy(sig = me.sign(inner.signingBytes()))).utf8()
@@ -582,6 +621,36 @@ class PolisNode(
         }
         publish(Crypto.ed25519KeyPair(), TxKind.DM, encodeJson(DmTx.serializer(), DmTx(boxes, chunks.map { it.first })), chunks)
     }
+
+    /** Mi código de contacto (QR o enlace), firmado, con mis direcciones actuales. */
+    suspend fun contactCode(): String {
+        val me = requireIdentity()
+        val peers = selfAddresses().filter { allowed(it) }.take(5)
+        val card = ContactCard(me.signPub, me.handle, me.boxPub, me.kemPub, peers)
+        return card.copy(sig = me.sign(card.signingBytes())).encode()
+    }
+
+    /** Añade a alguien por su código de contacto y conecta con él. Devuelve su identidad. */
+    suspend fun addContact(code: String): String {
+        val card = ContactCard.decode(code) ?: error("Código de contacto no válido")
+        val me = requireIdentity()
+        require(card.identity != me.signPub) { "Es tu propio código" }
+        val peers = card.peers.filter { PeerAddress.parse(it) != null && allowed(it) }
+        mutex.withLock {
+            identity = requireIdentity().let {
+                it.copy(contacts = it.contacts + card.identity, blocked = it.blocked - card.identity, contactCards = it.contactCards + (card.identity to card))
+            }
+            saveIdentity()
+            knownAddresses += peers
+            storage.savePeers(knownAddresses.toList())
+        }
+        peers.mapNotNull { PeerAddress.parse(it) }.forEach { a -> scope.launch { dial(a) } }
+        recompute()
+        return card.identity
+    }
+
+    fun contactHandle(peer: String): String =
+        state.value.registry.users[peer]?.display ?: identity?.contactCards?.get(peer)?.handle ?: state.value.registry.handleOf(peer)
 
     suspend fun markRead(peer: String) {
         val last = state.value.conversations.firstOrNull { it.peer == peer }?.lastTime ?: return

@@ -576,7 +576,7 @@ object DirectMessages {
             val readUntil = me.dmRead[peer] ?: 0L
             val blocked = peer in me.blocked
             ConversationView(
-                peer, registry.handleOf(peer), list,
+                peer, registry.users[peer]?.display ?: me.contactCards[peer]?.handle ?: registry.handleOf(peer), list,
                 unread = if (blocked) 0 else list.count { !it.mine && it.time > readUntil },
                 request = peer !in me.contacts && peer !in shared && list.none { it.mine },
                 blocked = blocked,
