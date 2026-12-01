@@ -118,6 +118,8 @@ interface PlatformActions {
     fun setHideContent(hide: Boolean)
     fun markLockSuggested()
     fun lockNow()
+    val globalDiscovery: StateFlow<Boolean>
+    fun setGlobalDiscovery(enabled: Boolean)
     val torEnabled: StateFlow<Boolean>
     fun setTor(enabled: Boolean)
     val backgroundStatus: StateFlow<BackgroundStatus>

@@ -311,6 +311,9 @@ class MainActivity : FragmentActivity(), PlatformActions {
 
     // ---------------------------------------------------------------- segundo plano
 
+    override val globalDiscovery: StateFlow<Boolean> get() = app.globalDiscovery
+    override fun setGlobalDiscovery(enabled: Boolean) = app.setGlobalDiscovery(enabled)
+
     override val torEnabled: StateFlow<Boolean> get() = app.tor.enabledFlow
     override fun setTor(enabled: Boolean) = app.tor.setEnabled(enabled)
 

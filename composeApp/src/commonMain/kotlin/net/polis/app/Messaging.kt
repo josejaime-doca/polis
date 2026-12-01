@@ -1,5 +1,6 @@
 package net.polis.app
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,13 +19,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
@@ -159,14 +163,19 @@ fun ConversationRow(ui: Ui, c: ConversationView) {
 @Composable
 fun NewMessageDialog(ui: Ui, onDismiss: () -> Unit) {
     var handle by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var showMine by remember { mutableStateOf(false) }
     val results = remember(handle, ui.st.registry) { if (handle.length >= 3) ui.node.findUsers(handle) else emptyList() }
+    fun add(c: String) = ui.act { val peer = ui.node.addContact(c); onDismiss(); ui.nav.go(Screen.Chat(peer)) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Nuevo mensaje") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(handle, { handle = it.trim().take(25) }, label = { Text("@usuario exacto") }, prefix = { Text("@") }, singleLine = true)
-                if (handle.length >= 3 && results.isEmpty()) Hint("No se encuentra. Tu móvil solo conoce a quien ya ha sincronizado con la red.")
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(handle, { handle = it.trim().take(25) }, label = { Text("Buscar @usuario exacto") }, prefix = { Text("@") }, singleLine = true)
+                if (handle.length >= 3 && results.isEmpty()) {
+                    Hint("No se encuentra en la red que conoce tu móvil. Con el descubrimiento global puede tardar unos minutos; si no, pídele su código de contacto.")
+                }
                 results.forEach { u ->
                     ListItem(
                         headlineContent = { Text("@${u.display}") },
@@ -175,10 +184,39 @@ fun NewMessageDialog(ui: Ui, onDismiss: () -> Unit) {
                     )
                 }
                 if (results.size > 1) Hint("Hay varias personas con ese nombre: comprueba la huella con quien quieres escribir.")
+                HorizontalDivider()
+                Text("Por código de contacto", style = MaterialTheme.typography.labelLarge)
+                OutlinedButton(onClick = { ui.act { ui.platform.scanQr()?.let { add(it) } } }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text("Escanear su código")
+                }
+                OutlinedTextField(code, { code = it.trim() }, label = { Text("o pega su código") }, maxLines = 3)
+                if (code.startsWith("polis-contacto1:")) Button(onClick = { add(code) }) { Text("Añadir y escribir") }
+                TextButton(onClick = { showMine = true }) { Text("Mostrar mi código de contacto") }
             }
         },
         confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } },
+    )
+    if (showMine) MyContactDialog(ui) { showMine = false }
+}
+
+@Composable
+fun MyContactDialog(ui: Ui, onDismiss: () -> Unit) {
+    var code by remember { mutableStateOf("") }
+    LaunchedEffect(ui.st.localAddresses) { code = runCatching { ui.node.contactCode() }.getOrDefault("") }
+    val qr = remember(code) { if (code.isBlank()) null else ui.platform.qrCode(code, 720) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Mi código de contacto") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (qr != null) Image(qr, "QR de contacto", Modifier.size(240.dp))
+                Text("@${ui.st.identity?.handle} · huella ${shortId(ui.me)}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
+                Hint("Quien lo escanee podrá escribirte directamente. Contiene tu identidad pública y tu dirección .onion, nunca tu IP ni claves secretas.")
+            }
+        },
+        confirmButton = { TextButton(onClick = { ui.platform.shareText(code) }, enabled = code.isNotBlank()) { Text("Compartir") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } },
     )
 }
 
@@ -187,7 +225,7 @@ fun NewMessageDialog(ui: Ui, onDismiss: () -> Unit) {
 @Composable
 fun ChatScreen(ui: Ui, peer: String) {
     val conv = ui.st.conversations.firstOrNull { it.peer == peer }
-    val handle = conv?.handle ?: ui.st.registry.handleOf(peer)
+    val handle = conv?.handle ?: ui.node.contactHandle(peer)
     val messages = conv?.messages.orEmpty()
     val listState = rememberLazyListState()
     var confirmBlock by remember { mutableStateOf(false) }

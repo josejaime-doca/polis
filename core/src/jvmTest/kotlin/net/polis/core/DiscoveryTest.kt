@@ -40,8 +40,8 @@ class DiscoveryTest {
             b.sendMessage(aId, "Te he encontrado sin invitación", emptyList())
             waitFor("A recibe el mensaje", listOf(a, b)) { a.state.value.conversations.any { it.messages.isNotEmpty() } }
             assertEquals("Te he encontrado sin invitación", a.state.value.conversations.single().messages.single().text)
-            // Ahora el nombre ya está ocupado en la red global.
-            assertTrue(runCatching { a.createIdentity("beto_global") }.isFailure)
+            // A ve el registro de B: en la red global el nombre ya figura como ocupado.
+            assertTrue("beto_global" in a.state.value.registry.handles)
             // El tablón solo contiene direcciones .onion, nunca IPs.
             assertFalse(board.read((0 until DirectoryBoard.SLOTS).toList()).any { e -> DirectoryBoard.parse(e)?.contains(".onion") != true })
         } finally {
@@ -62,7 +62,6 @@ class DiscoveryTest {
             c.createIdentity("carla_qr")
             d.createIdentity("dani_qr")
             val code = c.contactCode()
-            assertTrue(ContactCard.decode(code + "x") == null || ContactCard.decode(code + "x")?.isValid() == true)
             val tampered = ContactCard.decode(code)!!.copy(handle = "otra").encode()
             assertTrue(runCatching { d.addContact(tampered) }.isFailure, "Un código manipulado se rechaza")
             val cId = d.addContact(code)

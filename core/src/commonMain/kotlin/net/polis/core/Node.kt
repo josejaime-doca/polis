@@ -280,6 +280,7 @@ class PolisNode(
     // ------------------------------------------------------------------ identidad
 
     suspend fun createIdentity(handle: String) {
+        check(identity == null) { "Ya hay una identidad en este dispositivo" }
         val h = Names.normalizeHandle(handle)
         require(Names.isValidHandle(h)) { "El @usuario debe tener entre 3 y 24 caracteres: letras, números o _" }
         require(h !in state.value.registry.handles) { "@$h ya está en uso" }

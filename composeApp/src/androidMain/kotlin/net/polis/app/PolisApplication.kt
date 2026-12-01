@@ -30,6 +30,13 @@ class PolisApplication : Application() {
         private set
     lateinit var lock: AppLock
         private set
+    /** Descubrimiento global en el tablón público (activado por defecto). */
+    val globalDiscovery = kotlinx.coroutines.flow.MutableStateFlow(true)
+
+    fun setGlobalDiscovery(on: Boolean) {
+        getSharedPreferences("polis", MODE_PRIVATE).edit().putBoolean("global_discovery", on).apply()
+        globalDiscovery.value = on
+    }
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onCreate() {
@@ -41,9 +48,13 @@ class PolisApplication : Application() {
         lateinit var transport: TcpTransport
         tor = TorManager(this) { transport.port }
         transport = TcpTransport(socks = { tor.socks })
+        val dht = MainlineDht()
+        val prefs = getSharedPreferences("polis", MODE_PRIVATE)
+        globalDiscovery.value = prefs.getBoolean("global_discovery", true)
         node = PolisNode(
             storage, transport, UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            rendezvous = MainlineDht(), portMapper = UpnpPortMapper(), anonymity = tor,
+            rendezvous = dht, portMapper = UpnpPortMapper(), anonymity = tor,
+            directory = dht, globalDiscovery = { globalDiscovery.value },
         )
         node.start()
         tor.start()

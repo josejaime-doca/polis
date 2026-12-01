@@ -335,6 +335,7 @@ private fun NetworkTab(ui: Ui) {
     val st = ui.st
     val bg by ui.platform.backgroundStatus.collectAsState()
     val tor by ui.platform.torEnabled.collectAsState()
+    val global by ui.platform.globalDiscovery.collectAsState()
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
@@ -374,6 +375,18 @@ private fun NetworkTab(ui: Ui) {
                     else "Sin Tor se usa la DHT pública y UPnP: más rápido, pero los demás miembros pueden ver tu IP.")
                 }
                 Switch(checked = tor, onCheckedChange = { ui.platform.setTor(it) })
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Descubrimiento global", style = MaterialTheme.typography.titleSmall)
+                    Hint("Te une a la red global de Polis para encontrar a cualquiera por su @usuario. Usa un tablón público " +
+                        "de la red de BitTorrent: unos pocos nodos de esa red verán tu IP y que usas Polis (no quién eres ni qué haces). " +
+                        "Desactívalo si prefieres conectar solo con invitaciones y códigos de contacto.")
+                    if (global) Hint(st.directoryStatus)
+                }
+                Switch(checked = global, onCheckedChange = { ui.platform.setGlobalDiscovery(it) })
             }
         }
         item {
