@@ -93,6 +93,31 @@ class NodeIntegrationTest {
             waitFor("C tiene el tangle") { c.state.value.txCount >= a.state.value.txCount - 1 }
             assertTrue(c.state.value.orgs.isEmpty())
 
+            // ---------- Mensajes directos ----------
+            val cId = c.state.value.me!!
+            val aIdDm = a.state.value.me!!
+            assertEquals(cId, a.findUsers("@carla").single().signPub)
+            val photo = Crypto.randomBytes(300_000)
+            a.sendMessage(cId, "Hola Carla", listOf(LocalFile("foto.jpg", "image/jpeg", photo)))
+            waitFor("C recibe el mensaje directo") { c.state.value.conversations.any { it.peer == aIdDm } }
+            val convC = c.state.value.conversations.single { it.peer == aIdDm }
+            assertEquals("Hola Carla", convC.messages.single().text)
+            assertTrue(convC.request, "De alguien desconocido llega como solicitud")
+            assertEquals(1, convC.unread)
+            waitFor("C recibe la foto") { c.readFile(convC.messages.single().files.single()) != null }
+            assertContentEquals(photo, c.readFile(convC.messages.single().files.single()))
+            assertTrue(b.state.value.conversations.isEmpty(), "Un tercero no puede leer ni saber de la conversación")
+            c.markRead(aIdDm)
+            assertEquals(0, c.state.value.conversations.single().unread)
+            c.sendMessage(aIdDm, "¡Hola!", emptyList())
+            waitFor("A recibe la respuesta") { a.state.value.conversations.single { it.peer == cId }.messages.size == 2 }
+            assertFalse(c.state.value.conversations.single().request, "Al responder deja de ser solicitud")
+            c.setBlocked(aIdDm, true)
+            a.sendMessage(cId, "¿Sigues ahí?", emptyList())
+            delay(2000)
+            assertTrue(c.state.value.conversations.single().blocked)
+            assertEquals(0, c.state.value.conversations.single().unread)
+
             // ---------- Votaciones ----------
             waitFor("A conoce la clave de voto de B") { a.state.value.orgs[orgId]!!.voteKeys.containsKey(bId) }
             val aId = a.state.value.me!!

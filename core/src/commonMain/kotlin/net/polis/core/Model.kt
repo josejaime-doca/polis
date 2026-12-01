@@ -74,6 +74,30 @@ object TxKind {
     const val MSG = "msg"
     /** Papeleta de voto secreto: autor de un solo uso, contenido cifrado y firma de anillo. */
     const val BALLOT = "ballot"
+    /** Mensaje directo: autor de un solo uso y cajas selladas (destinatario y copia propia). */
+    const val DM = "dm"
+}
+
+/**
+ * Mensaje directo en el tangle. Desde fuera solo se ven dos cajas selladas anónimas y los
+ * hashes de los trozos adjuntos: ni quién escribe, ni a quién, ni qué.
+ */
+@Serializable
+data class DmTx(val boxes: List<String>, val chunks: List<String> = emptyList())
+
+@Serializable
+data class DmInner(
+    val from: String,
+    val to: String,
+    val id: String,
+    val text: String,
+    val files: List<FileRef> = emptyList(),
+    val sig: String = "",
+) {
+    fun signingBytes(): ByteArray {
+        val filesJson = encodeJson(kotlinx.serialization.builtins.ListSerializer(FileRef.serializer()), files)
+        return "polis-dm|$from|$to|$id|$text|".utf8() + Crypto.sha256(filesJson.utf8())
+    }
 }
 
 /** Registro público de un @usuario. Autor: clave de identidad. */

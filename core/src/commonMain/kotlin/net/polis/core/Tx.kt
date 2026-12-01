@@ -36,7 +36,7 @@ data class Tx(
         /** Bits a cero exigidos según el tipo: ~260 000 intentos para reservar un nombre, ~16 000 para el resto. */
         fun powBits(kind: String): Int = when (kind) {
             TxKind.USER, TxKind.ORG -> 18
-            TxKind.JOIN -> 16
+            TxKind.JOIN, TxKind.DM -> 16
             else -> 14
         }
 

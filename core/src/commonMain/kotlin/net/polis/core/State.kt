@@ -512,3 +512,59 @@ object StateBuilder {
     private fun validRole(r: Role) =
         r.id.length in 1..40 && r.name.length in 1..60 && r.rank in 0..1_000_000 && r.id.all { it.isLetterOrDigit() || it == '_' || it == '-' }
 }
+
+// ---------- Mensajes directos ----------
+
+data class DmView(val id: String, val from: String, val time: Long, val text: String, val files: List<FileRef>, val mine: Boolean)
+
+data class ConversationView(
+    val peer: String,
+    val handle: String,
+    val messages: List<DmView>,
+    val unread: Int,
+    /** Mensajes de alguien que no es contacto, no comparte organización y a quien nunca has escrito. */
+    val request: Boolean,
+    val blocked: Boolean,
+) {
+    val lastTime: Long get() = messages.lastOrNull()?.time ?: 0
+}
+
+object DirectMessages {
+    const val MAX_TEXT = 10_000
+    const val MAX_FILES = 5
+
+    /** Abre los mensajes directos dirigidos a mí o enviados por mí, comprobando la firma del remitente. */
+    fun conversations(ordered: List<Pair<String, Tx>>, me: Identity, registry: Registry, orgs: Collection<OrgView>): List<ConversationView> {
+        val box = me.boxKeyPair
+        val byPeer = LinkedHashMap<String, LinkedHashMap<String, DmView>>()
+        for ((_, tx) in ordered) {
+            if (tx.kind != TxKind.DM) continue
+            val dm = decodeOrNull(DmTx.serializer(), tx.body) ?: continue
+            if (dm.boxes.size > 2 || dm.chunks.size > 5 * 161) continue
+            val inner = dm.boxes.firstNotNullOfOrNull { b ->
+                runCatching { SealedBox.open(box, b.unb64()) }.getOrNull()?.let { decodeOrNull(DmInner.serializer(), it.decodeToString()) }
+            } ?: continue
+            if (inner.from != me.signPub && inner.to != me.signPub) continue
+            if (inner.text.length > MAX_TEXT || inner.files.size > MAX_FILES || inner.id.length > 64) continue
+            if (inner.files.any { !StateBuilder.validFile(it, dm.chunks) }) continue
+            val ok = runCatching { Crypto.ed25519Verify(inner.from.unb64(), inner.signingBytes(), inner.sig.unb64()) }.getOrDefault(false)
+            if (!ok) continue
+            val mine = inner.from == me.signPub
+            val peer = if (mine) inner.to else inner.from
+            if (peer == me.signPub) continue
+            byPeer.getOrPut(peer) { LinkedHashMap() }.putIfAbsent(inner.id, DmView(inner.id, inner.from, tx.time, inner.text, inner.files, mine))
+        }
+        val shared = orgs.filter { it.isMember(me.signPub) }.flatMapTo(HashSet()) { it.members.keys }
+        return byPeer.map { (peer, msgs) ->
+            val list = msgs.values.sortedBy { it.time }
+            val readUntil = me.dmRead[peer] ?: 0L
+            val blocked = peer in me.blocked
+            ConversationView(
+                peer, registry.handleOf(peer), list,
+                unread = if (blocked) 0 else list.count { !it.mine && it.time > readUntil },
+                request = peer !in me.contacts && peer !in shared && list.none { it.mine },
+                blocked = blocked,
+            )
+        }.sortedByDescending { it.lastTime }
+    }
+}

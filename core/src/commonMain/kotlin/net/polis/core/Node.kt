@@ -31,6 +31,8 @@ data class NodeState(
     val orgs: Map<String, OrgView> = emptyMap(),
     /** Solicitudes de ingreso aún sin aceptar: orgId -> nombre. */
     val pendingRequests: Map<String, String> = emptyMap(),
+    /** Conversaciones de mensajes directos, la más reciente primero. */
+    val conversations: List<ConversationView> = emptyList(),
     val peers: List<PeerInfo> = emptyList(),
     val knownAddresses: List<String> = emptyList(),
     val localAddresses: List<String> = emptyList(),
@@ -533,6 +535,60 @@ class PolisNode(
     suspend fun voidLedgerEntry(orgId: String, entryId: String, reason: String) =
         sendAction(orgId, OrgAction.VoidEntry(entryId, reason.trim()))
 
+    // ------------------------------------------------------------------ mensajes directos
+
+    /** Busca personas por @usuario (puede haber varias con el mismo nombre: se distinguen por huella). */
+    fun findUsers(handle: String): List<UserView> {
+        val reg = state.value.registry
+        val h = Names.normalizeHandle(handle)
+        return reg.handles[h].orEmpty().mapNotNull { reg.users[it] }.filter { it.signPub != identity?.signPub }
+    }
+
+    /**
+     * Envía un mensaje directo. Va sellado para el destinatario y con una copia sellada para mí;
+     * lo publica una clave de un solo uso, así que desde fuera no se sabe quién escribe a quién.
+     */
+    suspend fun sendMessage(peer: String, text: String, files: List<LocalFile>) {
+        val me = requireIdentity()
+        require(text.isNotBlank() || files.isNotEmpty()) { "Escribe algo o adjunta un archivo" }
+        require(text.length <= DirectMessages.MAX_TEXT) { "Mensaje demasiado largo" }
+        require(files.size <= DirectMessages.MAX_FILES) { "Como máximo ${DirectMessages.MAX_FILES} archivos por mensaje" }
+        require(peer !in me.blocked) { "Has bloqueado a esta persona" }
+        val peerBox = state.value.registry.users[peer]?.boxPub ?: error("Esa persona aún no está en la red que conoce tu móvil")
+        val encrypted = withContext(Dispatchers.Default) { files.map { Chunks.encrypt(it.name, it.mime, it.bytes) } }
+        val inner = DmInner(me.signPub, peer, Crypto.randomBytes(12).hex(), text.trim(), encrypted.map { it.ref })
+        val signed = encodeJson(DmInner.serializer(), inner.copy(sig = me.sign(inner.signingBytes()))).utf8()
+        val boxes = listOf(SealedBox.seal(peerBox.unb64(), signed), SealedBox.seal(me.boxPub.unb64(), signed)).map { it.b64() }.shuffled()
+        val chunks = encrypted.flatMap { it.chunks }
+        mutex.withLock {
+            identity = requireIdentity().let { it.copy(contacts = it.contacts + peer, dmRead = it.dmRead + (peer to nowMillis())) }
+            saveIdentity()
+        }
+        publish(Crypto.ed25519KeyPair(), TxKind.DM, encodeJson(DmTx.serializer(), DmTx(boxes, chunks.map { it.first })), chunks)
+    }
+
+    suspend fun markRead(peer: String) {
+        val last = state.value.conversations.firstOrNull { it.peer == peer }?.lastTime ?: return
+        if ((identity?.dmRead?.get(peer) ?: 0L) >= last) return
+        mutex.withLock { identity = requireIdentity().let { it.copy(dmRead = it.dmRead + (peer to last)) }; saveIdentity() }
+        recompute()
+    }
+
+    suspend fun acceptContact(peer: String) {
+        mutex.withLock { identity = requireIdentity().let { it.copy(contacts = it.contacts + peer, blocked = it.blocked - peer) }; saveIdentity() }
+        recompute()
+    }
+
+    suspend fun setBlocked(peer: String, blocked: Boolean) {
+        mutex.withLock {
+            identity = requireIdentity().let {
+                if (blocked) it.copy(blocked = it.blocked + peer, contacts = it.contacts - peer) else it.copy(blocked = it.blocked - peer)
+            }
+            saveIdentity()
+        }
+        recompute()
+    }
+
     // ------------------------------------------------------------------ invitaciones
 
     /** Código de invitación con un punto de encuentro secreto en la DHT (válido 14 días). */
@@ -679,7 +735,12 @@ class PolisNode(
         for (c in targets) runCatching { c.send(msg) }
     }
 
-    private fun wantedChunks(): Set<String> = state.value.orgs.values.flatMapTo(HashSet()) { it.wantedChunks }
+    private fun wantedChunks(): Set<String> {
+        val st = state.value
+        val set = st.orgs.values.flatMapTo(HashSet()) { it.wantedChunks }
+        st.conversations.filter { !it.blocked }.forEach { c -> c.messages.forEach { m -> m.files.forEach { set += it.chunks } } }
+        return set
+    }
 
     private suspend fun onMessage(from: SecureChannel, msg: Wire) {
         when (msg) {
@@ -945,8 +1006,12 @@ class PolisNode(
             identity
         }
         val pending = updatedIdentity?.requested.orEmpty().filterKeys { orgs[it]?.isMember(updatedIdentity!!.signPub) != true }
+        val conversations = updatedIdentity?.let { id ->
+            withContext(Dispatchers.Default) { DirectMessages.conversations(ordered, id, reg, orgs.values) }
+        }.orEmpty()
         _state.update {
-            it.copy(ready = true, identity = updatedIdentity, registry = reg, orgs = orgs, pendingRequests = pending, txCount = count)
+            it.copy(ready = true, identity = updatedIdentity, registry = reg, orgs = orgs, pendingRequests = pending,
+                conversations = conversations, txCount = count)
         }
     }
 }

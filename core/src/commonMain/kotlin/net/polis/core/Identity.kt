@@ -54,6 +54,12 @@ data class Identity(
     val voteKeys: Map<String, Pair<String, String>> = emptyMap(),
     /** orgId -> invitación abierta (token, caducidad en ms). */
     val invites: Map<String, Pair<String, Long>> = emptyMap(),
+    /** Contactos aceptados explícitamente (sus mensajes no van a "solicitudes"). */
+    val contacts: Set<String> = emptySet(),
+    /** Identidades bloqueadas: sus mensajes directos se ignoran. */
+    val blocked: Set<String> = emptySet(),
+    /** Conversación -> hora del último mensaje leído. */
+    val dmRead: Map<String, Long> = emptyMap(),
 ) {
     val boxKeyPair: KeyPair get() = KeyPair(boxPriv.unb64(), boxPub.unb64())
 
