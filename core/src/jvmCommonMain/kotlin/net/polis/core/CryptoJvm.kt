@@ -1,0 +1,94 @@
+package net.polis.core
+
+import org.bouncycastle.crypto.InvalidCipherTextException
+import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.digests.SHA256Digest
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator
+import org.bouncycastle.crypto.modes.ChaCha20Poly1305
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.params.HKDFParameters
+import org.bouncycastle.crypto.params.KeyParameter
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
+import java.security.SecureRandom
+
+actual fun nowMillis(): Long = System.currentTimeMillis()
+
+actual object Crypto {
+    private val rng = SecureRandom()
+
+    actual fun randomBytes(n: Int): ByteArray = ByteArray(n).also { rng.nextBytes(it) }
+
+    actual fun sha256(data: ByteArray): ByteArray {
+        val d = SHA256Digest()
+        d.update(data, 0, data.size)
+        return ByteArray(32).also { d.doFinal(it, 0) }
+    }
+
+    actual fun ed25519KeyPair(): KeyPair {
+        val priv = Ed25519PrivateKeyParameters(rng)
+        return KeyPair(priv.encoded, priv.generatePublicKey().encoded)
+    }
+
+    actual fun ed25519Sign(privateKey: ByteArray, message: ByteArray): ByteArray {
+        val s = Ed25519Signer()
+        s.init(true, Ed25519PrivateKeyParameters(privateKey, 0))
+        s.update(message, 0, message.size)
+        return s.generateSignature()
+    }
+
+    actual fun ed25519Verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean = try {
+        if (publicKey.size != 32 || signature.size != 64) false else {
+            val s = Ed25519Signer()
+            s.init(false, Ed25519PublicKeyParameters(publicKey, 0))
+            s.update(message, 0, message.size)
+            s.verifySignature(signature)
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    actual fun x25519KeyPair(): KeyPair {
+        val priv = X25519PrivateKeyParameters(rng)
+        return KeyPair(priv.encoded, priv.generatePublicKey().encoded)
+    }
+
+    actual fun x25519(privateKey: ByteArray, publicKey: ByteArray): ByteArray {
+        val a = X25519Agreement()
+        a.init(X25519PrivateKeyParameters(privateKey, 0))
+        return ByteArray(32).also { a.calculateAgreement(X25519PublicKeyParameters(publicKey, 0), it, 0) }
+    }
+
+    actual fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        val g = HKDFBytesGenerator(SHA256Digest())
+        g.init(HKDFParameters(ikm, salt, info))
+        return ByteArray(length).also { g.generateBytes(it, 0, length) }
+    }
+
+    actual fun aeadEncrypt(key: ByteArray, nonce: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        val c = ChaCha20Poly1305()
+        c.init(true, AEADParameters(KeyParameter(key), 128, nonce, aad))
+        val out = ByteArray(c.getOutputSize(plaintext.size))
+        var len = c.processBytes(plaintext, 0, plaintext.size, out, 0)
+        len += c.doFinal(out, len)
+        return if (len == out.size) out else out.copyOf(len)
+    }
+
+    actual fun aeadDecrypt(key: ByteArray, nonce: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray? = try {
+        val c = ChaCha20Poly1305()
+        c.init(false, AEADParameters(KeyParameter(key), 128, nonce, aad))
+        val out = ByteArray(c.getOutputSize(ciphertext.size))
+        var len = c.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+        len += c.doFinal(out, len)
+        if (len == out.size) out else out.copyOf(len)
+    } catch (_: InvalidCipherTextException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
+    }
+}

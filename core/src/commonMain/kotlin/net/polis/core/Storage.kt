@@ -1,0 +1,31 @@
+package net.polis.core
+
+/** Almacenamiento local del nodo. La implementación de Android cifra la identidad con el Keystore. */
+interface Storage {
+    fun loadTxs(): List<String>
+    fun appendTx(wire: String)
+    fun hasChunk(id: String): Boolean
+    fun getChunk(id: String): ByteArray?
+    fun putChunk(id: String, data: ByteArray)
+    fun loadIdentity(): String?
+    fun saveIdentity(json: String)
+    fun loadPeers(): List<String>
+    fun savePeers(peers: List<String>)
+}
+
+/** Implementación en memoria, útil para pruebas. */
+class MemoryStorage : Storage {
+    private val txs = ArrayList<String>()
+    private val chunks = HashMap<String, ByteArray>()
+    private var identity: String? = null
+    private var peers: List<String> = emptyList()
+    override fun loadTxs() = txs.toList()
+    override fun appendTx(wire: String) { txs += wire }
+    override fun hasChunk(id: String) = id in chunks
+    override fun getChunk(id: String) = chunks[id]
+    override fun putChunk(id: String, data: ByteArray) { chunks[id] = data }
+    override fun loadIdentity() = identity
+    override fun saveIdentity(json: String) { identity = json }
+    override fun loadPeers() = peers
+    override fun savePeers(peers: List<String>) { this.peers = peers }
+}

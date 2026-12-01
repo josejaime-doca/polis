@@ -1,0 +1,68 @@
+package net.polis.app
+
+import android.app.Application
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import net.polis.core.FileStorage
+import net.polis.core.PolisNode
+import net.polis.core.TcpTransport
+import net.polis.core.UdpDiscovery
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+class PolisApplication : Application() {
+    lateinit var node: PolisNode
+        private set
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // Necesario para recibir los anuncios UDP de otros nodos en la Wi-Fi.
+        multicastLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createMulticastLock("polis-discovery")?.apply { setReferenceCounted(false); acquire() }
+        val storage = FileStorage(File(filesDir, "polis"), KeystoreCipher)
+        node = PolisNode(storage, TcpTransport(), UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default))
+        node.start()
+    }
+}
+
+/** Cifra la identidad (claves privadas) con una clave AES que vive en el Android Keystore. */
+object KeystoreCipher : FileStorage.SecretCipher {
+    private const val ALIAS = "polis_identity"
+    private const val IV = 12
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    override fun encrypt(data: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        return c.iv + c.doFinal(data)
+    }
+
+    override fun decrypt(data: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOfRange(0, IV)))
+        return c.doFinal(data, IV, data.size - IV)
+    }
+}

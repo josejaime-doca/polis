@@ -1,0 +1,92 @@
+package net.polis.core
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+
+/** Transporte TCP con tramas de longitud prefijada. Funciona en red local y con IPv6 público. */
+class TcpTransport(private val preferredPort: Int = DEFAULT_PORT) : Transport {
+    companion object {
+        const val DEFAULT_PORT = 47470
+        const val MAX_FRAME = 2 * 1024 * 1024
+    }
+
+    @Volatile private var server: ServerSocket? = null
+    override val port: Int get() = server?.localPort ?: preferredPort
+
+    override suspend fun listen(onConnection: suspend (Connection) -> Unit) = coroutineScope {
+        val s = withContext(Dispatchers.IO) {
+            runCatching { ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(preferredPort)) } }
+                .getOrElse { ServerSocket(0) }
+        }
+        server = s
+        while (isActive && !s.isClosed) {
+            val socket = runCatching { withContext(Dispatchers.IO) { s.accept() } }.getOrNull() ?: break
+            launch { onConnection(TcpConnection(socket)) }
+        }
+    }
+
+    override suspend fun connect(address: PeerAddress): Connection = withContext(Dispatchers.IO) {
+        val socket = Socket()
+        socket.connect(InetSocketAddress(address.host, address.port), 8000)
+        TcpConnection(socket)
+    }
+
+    override fun localAddresses(): List<PeerAddress> = runCatching {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            .map { PeerAddress((it.hostAddress ?: "").substringBefore('%'), port) }
+    }.getOrDefault(emptyList()).filter { it.host.isNotBlank() }.let { list ->
+        // IPv6 global primero si existe: permite conexiones directas por internet sin NAT.
+        list.sortedBy { a -> if (a.host.contains(':') && !a.host.startsWith("fd") && !a.host.startsWith("fc")) 0 else 1 }
+    }
+
+    override fun stop() {
+        runCatching { server?.close() }
+    }
+
+    private class TcpConnection(private val socket: Socket) : Connection {
+        private val input = DataInputStream(socket.getInputStream().buffered())
+        private val output = DataOutputStream(socket.getOutputStream().buffered())
+        override val remote = PeerAddress(
+            (socket.inetAddress?.hostAddress ?: "?").substringBefore('%'),
+            socket.port,
+        )
+
+        init {
+            socket.tcpNoDelay = true
+            socket.soTimeout = 120_000
+        }
+
+        override suspend fun send(frame: ByteArray) = withContext(Dispatchers.IO) {
+            synchronized(output) {
+                output.writeInt(frame.size)
+                output.write(frame)
+                output.flush()
+            }
+        }
+
+        override suspend fun receive(): ByteArray? = withContext(Dispatchers.IO) {
+            try {
+                val len = input.readInt()
+                if (len < 0 || len > MAX_FRAME) null else ByteArray(len).also { input.readFully(it) }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        override fun close() {
+            runCatching { socket.close() }
+        }
+    }
+}

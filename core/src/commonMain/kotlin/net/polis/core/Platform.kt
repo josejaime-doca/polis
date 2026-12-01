@@ -1,0 +1,29 @@
+package net.polis.core
+
+/** Milisegundos desde epoch. */
+expect fun nowMillis(): Long
+
+class KeyPair(val private: ByteArray, val public: ByteArray)
+
+/**
+ * Primitivas criptográficas. Implementación JVM/Android con BouncyCastle;
+ * en iOS se implementará con libsodium.
+ *
+ * - Firmas: Ed25519
+ * - Acuerdo de claves: X25519
+ * - Cifrado autenticado: ChaCha20-Poly1305 (clave 32 bytes, nonce 12 bytes)
+ * - Derivación: HKDF-SHA256
+ */
+expect object Crypto {
+    fun randomBytes(n: Int): ByteArray
+    fun sha256(data: ByteArray): ByteArray
+    fun ed25519KeyPair(): KeyPair
+    fun ed25519Sign(privateKey: ByteArray, message: ByteArray): ByteArray
+    fun ed25519Verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean
+    fun x25519KeyPair(): KeyPair
+    fun x25519(privateKey: ByteArray, publicKey: ByteArray): ByteArray
+    fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray
+    fun aeadEncrypt(key: ByteArray, nonce: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray
+    /** Devuelve null si la autenticación falla. */
+    fun aeadDecrypt(key: ByteArray, nonce: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray?
+}
