@@ -43,6 +43,22 @@ trozos de archivos cifrados, al estilo torrent.
   Se prueba en JVM (`./gradlew :core:jvmTest`).
 - `composeApp/` — interfaz en Compose Multiplatform (Android; iOS preparado).
 
+## Seguridad
+
+Ver [SECURITY.md](SECURITY.md) para el modelo de amenazas y los límites conocidos.
+
+### Firma de las releases (importante)
+
+Las releases se firman con una clave **privada** si existen estos secretos en GitHub
+(*Settings → Secrets and variables → Actions*):
+
+- `POLIS_KEYSTORE_B64`: el almacén de claves en base64 (`base64 -w0 polis.jks`)
+- `POLIS_KEYSTORE_PASSWORD`, `POLIS_KEY_ALIAS` y `POLIS_KEY_PASSWORD`
+
+Para crear la clave: `keytool -genkeypair -keystore polis.jks -alias polis -keyalg RSA -keysize 4096 -validity 10000`.
+Guarda `polis.jks` y sus contraseñas fuera del repositorio: quien los tenga puede publicar actualizaciones.
+Sin esos secretos se usa la clave de pruebas, que es pública.
+
 ## Compilar
 
 Requiere JDK 17 y el SDK de Android (Android Studio lo trae).

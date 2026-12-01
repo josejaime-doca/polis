@@ -371,6 +371,10 @@ private fun NetworkTab(ui: Ui) {
                 Button(onClick = { ui.act { ui.node.addPeer(address) }; address = "" }, enabled = !ui.busy && address.isNotBlank()) { Text("Conectar") }
             }
         }
+        if (st.netLog.isNotEmpty()) {
+            item { SectionTitle("Registro de red") }
+            items(st.netLog.reversed().take(15)) { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall) }
+        }
         if (st.knownAddresses.isNotEmpty()) {
             item { SectionTitle("Nodos conocidos (${st.knownAddresses.size})") }
             items(st.knownAddresses.take(30)) { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
