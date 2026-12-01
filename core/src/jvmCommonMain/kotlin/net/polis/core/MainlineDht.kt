@@ -228,8 +228,10 @@ class MainlineDht(
     }
 
     /** Escribe un valor en una casilla al azar del tablón (sobrescribe lo que hubiera). */
-    override suspend fun write(value: String) = withContext(Dispatchers.IO) {
-        val slot = (0 until DirectoryBoard.SLOTS).random()
+    override suspend fun write(value: String) = writeSlot((0 until DirectoryBoard.SLOTS).random(), value)
+
+    /** Escribe en una casilla concreta. Devuelve cuántos nodos de la DHT aceptaron guardarlo. */
+    suspend fun writeSlot(slot: Int, value: String): Unit = withContext(Dispatchers.IO) {
         val salt = DirectoryBoard.salt(slot)
         val target = Crypto.sha1(DirectoryBoard.publicKey + salt)
         var maxSeq = 0L
@@ -240,15 +242,18 @@ class MainlineDht(
         require(v.size <= 900)
         val seq = maxOf(maxSeq + 1, nowMillis() / 1000)
         val sig = Crypto.ed25519Sign(DirectoryBoard.privateKey, DirectoryBoard.signingBuffer(salt, seq, Bencode.encode(v)))
-        nodes.filter { it.token != null }.take(K).map { n ->
+        val accepted = nodes.filter { it.token != null }.take(K).map { n ->
             async {
                 query(n.addr, "put", mapOf(
                     "k" to DirectoryBoard.publicKey, "salt" to salt, "seq" to seq, "sig" to sig, "token" to n.token!!, "v" to v,
                 ))
             }
-        }.awaitAll()
-        Unit
+        }.awaitAll().count { it != null }
+        lastWriteAccepted = accepted
     }
+
+    @Volatile var lastWriteAccepted = 0
+        private set
 
     override fun observedAddresses(): List<String> {
         val cutoff = nowMillis() - 30 * 60_000
