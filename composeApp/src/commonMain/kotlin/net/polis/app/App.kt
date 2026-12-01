@@ -134,6 +134,7 @@ sealed class Screen {
     data class Poll(val orgId: String, val pollId: String) : Screen()
     data class NewEntry(val orgId: String) : Screen()
     data class Entry(val orgId: String, val entryId: String) : Screen()
+    data class Chat(val peer: String) : Screen()
 }
 
 class Navigator {
@@ -230,6 +231,7 @@ fun PolisApp(node: PolisNode, platform: PlatformActions, nav: Navigator) {
                     is Screen.Poll -> PollScreen(ui, s.orgId, s.pollId)
                     is Screen.NewEntry -> NewEntryScreen(ui, s.orgId)
                     is Screen.Entry -> EntryScreen(ui, s.orgId, s.entryId)
+                    is Screen.Chat -> ChatScreen(ui, s.peer)
                 }
             }
         }

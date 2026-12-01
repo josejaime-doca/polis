@@ -180,7 +180,7 @@ private fun MembersTab(ui: Ui, org: OrgView) {
             ListItem(
                 headlineContent = { Text("@${m.handle}" + if (m.identity == ui.me) " (tú)" else "") },
                 supportingContent = { Text(roleName + if (m.admin) " · Administración" else "") },
-                modifier = Modifier.clickable(enabled = m.identity != ui.me && org.can(ui.me, Perm.MANAGE_MEMBERS)) { selected = m },
+                modifier = Modifier.clickable(enabled = m.identity != ui.me) { selected = m },
             )
             HorizontalDivider()
         }
@@ -197,6 +197,7 @@ private fun MembersTab(ui: Ui, org: OrgView) {
 private fun MemberDialog(ui: Ui, org: OrgView, m: MemberView, onDismiss: () -> Unit) {
     val myRank = org.rankOf(ui.me)
     val assignable = org.roles.values.filter { org.isAdmin(ui.me) || it.rank < myRank }.sortedByDescending { it.rank }
+    val canManage = org.can(ui.me, Perm.MANAGE_MEMBERS) && (org.isAdmin(ui.me) || org.rankOf(m.identity) < myRank)
     var roleId by remember { mutableStateOf(m.roleId) }
     var confirmRemove by remember { mutableStateOf(false) }
     AlertDialog(
@@ -204,6 +205,9 @@ private fun MemberDialog(ui: Ui, org: OrgView, m: MemberView, onDismiss: () -> U
         title = { Text("@${m.handle}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("${org.roles[m.roleId]?.name ?: ""} · huella ${shortId(m.identity)}", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { onDismiss(); ui.nav.go(Screen.Chat(m.identity)) }) { Text("Enviar mensaje") }
+                if (!canManage) return@Column
                 Text("Cargo", style = MaterialTheme.typography.labelLarge)
                 assignable.forEach { r -> ChoiceRow(r.name, roleId == r.id) { roleId = r.id } }
                 if (org.isAdmin(ui.me) && m.identity != org.founder) {
@@ -221,7 +225,7 @@ private fun MemberDialog(ui: Ui, org: OrgView, m: MemberView, onDismiss: () -> U
             }
         },
         confirmButton = {
-            TextButton(onClick = { ui.act { ui.node.setRole(org.orgId, m.identity, roleId) }; onDismiss() }, enabled = roleId != m.roleId) { Text("Guardar cargo") }
+            if (canManage) TextButton(onClick = { ui.act { ui.node.setRole(org.orgId, m.identity, roleId) }; onDismiss() }, enabled = roleId != m.roleId) { Text("Guardar cargo") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } },
     )

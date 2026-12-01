@@ -77,6 +77,7 @@ class SyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var watcher: Job? = null
     private val seen = HashMap<String, Counts>()
+    private val seenDm = HashMap<String, Int>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,6 +113,7 @@ class SyncService : Service() {
 
     private fun notifyChanges(st: NodeState) {
         val me = st.me ?: return
+        notifyMessages(st)
         for (org in st.orgs.values) {
             if (!org.isMember(me)) continue
             val now = Counts(
@@ -142,6 +144,32 @@ class SyncService : Service() {
                     .setSmallIcon(R.drawable.ic_stat_polis)
                     .setContentTitle("#${org.name}")
                     .setContentText(news.joinToString(", ").replaceFirstChar { it.uppercase() })
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setPublicVersion(public)
+                    .setContentIntent(openApp())
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
+    }
+
+    /** Un aviso por conversación con mensajes nuevos; nunca muestra el contenido. */
+    private fun notifyMessages(st: NodeState) {
+        for (c in st.conversations) {
+            if (c.blocked) continue
+            val before = seenDm.put(c.peer, c.unread)
+            if (before == null || c.unread <= before || AppVisibility.visible) continue
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) continue
+            val public = Notification.Builder(this, CHANNEL_NEWS).setSmallIcon(R.drawable.ic_stat_polis)
+                .setContentTitle("Polis").setContentText("Tienes novedades").build()
+            getSystemService(NotificationManager::class.java).notify(
+                c.peer.hashCode(),
+                Notification.Builder(this, CHANNEL_NEWS)
+                    .setSmallIcon(R.drawable.ic_stat_polis)
+                    .setContentTitle("@${c.handle}")
+                    .setContentText(if (c.request) "Solicitud de mensaje" else if (c.unread == 1) "Mensaje nuevo" else "${c.unread} mensajes nuevos")
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setPublicVersion(public)
                     .setContentIntent(openApp())

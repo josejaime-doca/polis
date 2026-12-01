@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,6 +65,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import net.polis.core.ConversationView
+import net.polis.core.OrgView
 import net.polis.core.Perm
 import net.polis.core.RolePresets
 import net.polis.core.shortId
@@ -142,7 +146,10 @@ fun MainScreen(ui: Ui, screen: Screen) {
         bottomBar = {
             NavigationBar(containerColor = Color.White) {
                 NavigationBarItem(selected = screen == Screen.Home, onClick = { ui.nav.root(Screen.Home) },
-                    icon = { Icon(Icons.Filled.Groups, null) }, label = { Text("Organizaciones") })
+                    icon = {
+                        val unread = ui.st.conversations.filter { !it.blocked }.sumOf { it.unread }
+                        BadgedBox(badge = { if (unread > 0) Badge { Text("$unread") } }) { Icon(Icons.Filled.Groups, null) }
+                    }, label = { Text("Inicio") })
                 NavigationBarItem(selected = screen == Screen.Network, onClick = { ui.nav.root(Screen.Network) },
                     icon = { Icon(Icons.Filled.Hub, null) }, label = { Text("Red (${ui.st.peers.size})") })
                 NavigationBarItem(selected = screen == Screen.Security, onClick = { ui.nav.root(Screen.Security) },
@@ -185,8 +192,15 @@ private fun BackgroundPrompt(ui: Ui) {
 private fun OrgListTab(ui: Ui) {
     var showCreate by remember { mutableStateOf(false) }
     var showJoin by remember { mutableStateOf(false) }
-    val myOrgs = ui.st.orgs.values.filter { it.isMember(ui.me) }.sortedBy { it.name }
+    var showMessage by remember { mutableStateOf(false) }
+    var showRequests by remember { mutableStateOf(false) }
     val bg by ui.platform.backgroundStatus.collectAsState()
+    // Organizaciones y conversaciones en una sola lista, ordenadas por última actividad.
+    val myOrgs = ui.st.orgs.values.filter { it.isMember(ui.me) }
+    val visible = ui.st.conversations.filter { !it.blocked }
+    val requests = visible.filter { it.request }
+    val entries: List<Pair<Long, Any>> =
+        myOrgs.map { orgActivity(it) to it as Any } + visible.filter { !it.request }.map { it.lastTime to it as Any }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (bg == BackgroundStatus.NEEDS_PERMISSION) item {
             OutlinedCard(Modifier.fillMaxWidth().clickable { ui.platform.enableBackground() }) {
@@ -199,37 +213,26 @@ private fun OrgListTab(ui: Ui) {
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { showCreate = true }, enabled = !ui.busy) { Text("Crear organización") }
+                Button(onClick = { showMessage = true }, enabled = !ui.busy) { Text("Mensaje") }
+                OutlinedButton(onClick = { showCreate = true }, enabled = !ui.busy) { Text("Crear") }
                 OutlinedButton(onClick = { showJoin = true }, enabled = !ui.busy) { Text("Unirme") }
             }
         }
-        if (myOrgs.isEmpty() && ui.st.pendingRequests.isEmpty()) {
-            item { Hint("Aún no perteneces a ninguna organización. Crea una o únete con un código o QR de invitación.") }
-        }
-        items(myOrgs, key = { it.orgId }) { org ->
-            OutlinedCard(Modifier.fillMaxWidth().clickable { ui.nav.go(Screen.Org(org.orgId)) }) {
-                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OrgBadge(ui, org)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("#${org.name}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        if (org.description.isNotBlank()) Text(org.description, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                        val role = org.roleOf(ui.me)?.name ?: ""
-                        val openPolls = org.polls.count { it.isOpen(net.polis.core.nowMillis()) }
-                        Text(
-                            listOfNotNull(role, "${org.members.size} miembros", if (openPolls > 0) "$openPolls votaciones abiertas" else null)
-                                .filter { it.isNotBlank() }.joinToString(" · "),
-                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (org.pendingJoins.isNotEmpty() && org.can(ui.me, Perm.MANAGE_MEMBERS)) {
-                            Text("${org.pendingJoins.size} solicitudes pendientes", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
+        if (requests.isNotEmpty()) item {
+            OutlinedCard(Modifier.fillMaxWidth().clickable { showRequests = !showRequests }) {
+                Text("Solicitudes de mensaje (${requests.size})", Modifier.padding(14.dp), fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.tertiary)
             }
         }
+        if (showRequests) items(requests, key = { "req-" + it.peer }) { ConversationRow(ui, it) }
+        if (entries.isEmpty() && ui.st.pendingRequests.isEmpty()) {
+            item { Hint("Aún no tienes organizaciones ni conversaciones. Escribe a alguien por su @usuario, crea una organización o únete con un código o QR.") }
+        }
+        items(entries.sortedByDescending { it.first }.map { it.second }, key = { e -> if (e is OrgView) "org-" + e.orgId else "dm-" + (e as ConversationView).peer }) { e ->
+            if (e is OrgView) OrgRow(ui, e) else ConversationRow(ui, e as ConversationView)
+        }
         if (ui.st.pendingRequests.isNotEmpty()) {
-            item { SectionTitle("Solicitudes enviadas") }
+            item { SectionTitle("Solicitudes de ingreso enviadas") }
             items(ui.st.pendingRequests.entries.toList(), key = { it.key }) { (_, name) ->
                 ListItem(headlineContent = { Text("#$name") }, supportingContent = { Text("Esperando a que la administración te admita") })
             }
@@ -237,6 +240,37 @@ private fun OrgListTab(ui: Ui) {
     }
     if (showCreate) CreateOrgDialog(ui) { showCreate = false }
     if (showJoin) JoinDialog(ui) { showJoin = false }
+    if (showMessage) NewMessageDialog(ui) { showMessage = false }
+}
+
+private fun orgActivity(org: OrgView): Long = maxOf(
+    org.debates.maxOfOrNull { d -> d.posts.lastOrNull()?.time ?: d.time } ?: 0L,
+    org.polls.maxOfOrNull { it.time } ?: 0L,
+    org.ledger.maxOfOrNull { it.time } ?: 0L,
+)
+
+@Composable
+private fun OrgRow(ui: Ui, org: OrgView) {
+    OutlinedCard(Modifier.fillMaxWidth().clickable { ui.nav.go(Screen.Org(org.orgId)) }) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            OrgBadge(ui, org)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("#${org.name}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (org.description.isNotBlank()) Text(org.description, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                val role = org.roleOf(ui.me)?.name ?: ""
+                val openPolls = org.polls.count { it.isOpen(net.polis.core.nowMillis()) }
+                Text(
+                    listOfNotNull(role, "${org.members.size} miembros", if (openPolls > 0) "$openPolls votaciones abiertas" else null)
+                        .filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (org.pendingJoins.isNotEmpty() && org.can(ui.me, Perm.MANAGE_MEMBERS)) {
+                    Text("${org.pendingJoins.size} solicitudes de ingreso", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
 }
 
 @Composable
