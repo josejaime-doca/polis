@@ -294,6 +294,7 @@ private fun NetworkTab(ui: Ui) {
     var backup by remember { mutableStateOf(false) }
     val st = ui.st
     val bg by ui.platform.backgroundStatus.collectAsState()
+    val tor by ui.platform.torEnabled.collectAsState()
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
@@ -326,13 +327,25 @@ private fun NetworkTab(ui: Ui) {
         item { HorizontalDivider() }
         item { SectionTitle("Internet") }
         item {
-            Hint(st.internetStatus.ifBlank { "Buscando en la DHT pública…" })
-            Text(
-                st.publicAddress?.let { "Accesible desde internet en $it (puerto abierto con UPnP)" }
-                    ?: "Sin puerto abierto: se conecta a través de otros miembros accesibles.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            if (st.observedIps.isNotEmpty()) Text("IP pública: ${st.observedIps.joinToString()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Tor (recomendado)", style = MaterialTheme.typography.titleSmall)
+                    Hint(if (tor) "Tu IP queda oculta y cualquier miembro puede conectar contigo aunque esté en datos móviles."
+                    else "Sin Tor se usa la DHT pública y UPnP: más rápido, pero los demás miembros pueden ver tu IP.")
+                }
+                Switch(checked = tor, onCheckedChange = { ui.platform.setTor(it) })
+            }
+        }
+        item {
+            Hint(st.internetStatus.ifBlank { if (tor) "Arrancando Tor…" else "Buscando en la DHT pública…" })
+            if (!tor) {
+                Text(
+                    st.publicAddress?.let { "Accesible desde internet en $it (puerto abierto con UPnP)" }
+                        ?: "Sin puerto abierto: se conecta a través de otros miembros accesibles.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (st.observedIps.isNotEmpty()) Text("IP pública: ${st.observedIps.joinToString()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+            }
         }
         item { SectionTitle("Mis direcciones") }
         if (st.localAddresses.isEmpty()) item { Hint("Sin red") }

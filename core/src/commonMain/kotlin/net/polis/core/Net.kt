@@ -62,6 +62,36 @@ interface Rendezvous {
     fun stop()
 }
 
+/**
+ * Capa de anonimato (Tor). Cuando está activa, el nodo:
+ * - publica su dirección .onion en lugar de su IP pública;
+ * - solo se conecta por internet a direcciones .onion (a través de Tor);
+ * - no usa la DHT ni UPnP, que revelarían su IP.
+ * En la Wi-Fi local sigue conectando directamente.
+ */
+interface Anonymity {
+    val enabled: Boolean
+    /** Dirección .onion propia (sin puerto) cuando el servicio está publicado. */
+    val onionAddress: String?
+    val status: String
+}
+
+object Addresses {
+    /** Puerto virtual del servicio .onion de Polis. */
+    const val ONION_PORT = 47470
+
+    fun isOnion(host: String) = host.endsWith(".onion", ignoreCase = true)
+
+    /** Direcciones de red local o privadas (se puede conectar sin revelar la IP pública). */
+    fun isLocal(host: String): Boolean {
+        val h = host.lowercase()
+        if (h.contains(':')) return h.startsWith("fe80") || h.startsWith("fc") || h.startsWith("fd") || h == "::1"
+        val p = h.split('.').mapNotNull { it.toIntOrNull() }
+        if (p.size != 4) return false
+        return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] in 16..31) || (p[0] == 169 && p[1] == 254)
+    }
+}
+
 /** Apertura automática de puerto en el router (UPnP). Devuelve la dirección pública abierta. */
 interface PortMapper {
     suspend fun map(port: Int): PeerAddress?

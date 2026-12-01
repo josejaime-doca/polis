@@ -75,6 +75,8 @@ interface PlatformActions {
     fun decodeImage(bytes: ByteArray): ImageBitmap?
     fun formatTime(millis: Long): String
     fun today(): String
+    val torEnabled: StateFlow<Boolean>
+    fun setTor(enabled: Boolean)
     val backgroundStatus: StateFlow<BackgroundStatus>
     fun enableBackground()
     fun disableBackground()

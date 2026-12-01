@@ -26,6 +26,8 @@ class PolisApplication : Application() {
         private set
     lateinit var background: BackgroundController
         private set
+    lateinit var tor: TorManager
+        private set
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onCreate() {
@@ -34,11 +36,15 @@ class PolisApplication : Application() {
         multicastLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
             ?.createMulticastLock("polis-discovery")?.apply { setReferenceCounted(false); acquire() }
         val storage = FileStorage(File(filesDir, "polis"), KeystoreCipher)
+        lateinit var transport: TcpTransport
+        tor = TorManager(this) { transport.port }
+        transport = TcpTransport(socks = { tor.socks })
         node = PolisNode(
-            storage, TcpTransport(), UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default),
-            rendezvous = MainlineDht(), portMapper = UpnpPortMapper(),
+            storage, transport, UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            rendezvous = MainlineDht(), portMapper = UpnpPortMapper(), anonymity = tor,
         )
         node.start()
+        tor.start()
         background = BackgroundController(this)
         background.refresh()
         background.startIfWanted()

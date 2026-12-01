@@ -257,6 +257,9 @@ class MainActivity : ComponentActivity(), PlatformActions {
 
     // ---------------------------------------------------------------- segundo plano
 
+    override val torEnabled: StateFlow<Boolean> get() = app.tor.enabledFlow
+    override fun setTor(enabled: Boolean) = app.tor.setEnabled(enabled)
+
     override val backgroundStatus: StateFlow<BackgroundStatus> get() = app.background.status
 
     override fun enableBackground() {

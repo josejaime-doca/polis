@@ -57,6 +57,7 @@ class PolisNode(
     private val scope: CoroutineScope,
     private val rendezvous: Rendezvous? = null,
     private val portMapper: PortMapper? = null,
+    private val anonymity: Anonymity? = null,
 ) {
     companion object {
         private const val MAX_CHANNELS = 24
@@ -83,6 +84,15 @@ class PolisNode(
     private var networkJob: Job? = null
     private val maintaining = Mutex()
     private val maintenanceAttempts = HashMap<String, Long>()
+
+    private val torOn: Boolean get() = anonymity?.enabled == true
+
+    /** Con Tor activo, por internet solo se usan direcciones .onion; en la red local, directas. */
+    private fun allowed(address: String): Boolean {
+        if (!torOn) return true
+        val host = PeerAddress.parse(address)?.host ?: return false
+        return Addresses.isOnion(host) || Addresses.isLocal(host)
+    }
 
     private val _state = MutableStateFlow(NodeState())
     val state: StateFlow<NodeState> = _state.asStateFlow()
@@ -125,15 +135,20 @@ class PolisNode(
             }
             launch { internetLoop() }
             while (true) {
-                _state.update { it.copy(localAddresses = transport.localAddresses().map { a -> a.toString() }) }
+                _state.update { it.copy(localAddresses = selfAddresses()) }
                 val tips = mutex.withLock { tangle.tips() }
                 broadcast(Wire.Tips(tips))
                 requestMissingChunks()
                 maintain()
+                if (torOn) {
+                    // Al activar Tor se cierran las conexiones directas por internet que revelan la IP.
+                    val exposed = channelsLock.withLock { channels.values.filter { !allowed(it.remote.toString()) } }
+                    exposed.forEach { it.close() }
+                }
                 val connectedCount = channelsLock.withLock { channels.size }
                 if (connectedCount < MAX_CHANNELS) {
                     val candidates = mutex.withLock { knownAddresses.toList() }
-                    for (a in candidates.shuffled().take(4)) PeerAddress.parse(a)?.let { launch { dial(it) } }
+                    for (a in candidates.filter { allowed(it) }.shuffled().take(6)) PeerAddress.parse(a)?.let { launch { dial(it) } }
                 }
                 delay(GOSSIP_INTERVAL_MS)
             }
@@ -149,6 +164,12 @@ class PolisNode(
     private suspend fun internetLoop() = coroutineScope {
         delay(3_000)
         while (true) {
+            if (torOn) {
+                // Con Tor no se usa ni la DHT ni UPnP: revelarían la IP pública.
+                _state.update { it.copy(publicAddress = null, observedIps = emptyList(), internetStatus = anonymity?.status ?: "") }
+                delay(5_000)
+                continue
+            }
             val mapped = portMapper?.let { pm -> runCatching { pm.map(transport.port) }.getOrNull() }
             _state.update { it.copy(publicAddress = mapped?.toString()) }
             val r = rendezvous
@@ -156,6 +177,7 @@ class PolisNode(
                 val topics = rendezvousTopics()
                 var found = 0
                 for (topic in topics) {
+                    if (torOn) break
                     val peers = runCatching { r.lookup(topic) }.getOrDefault(emptyList())
                     val self = selfAddresses().toSet()
                     peers.filter { it.toString() !in self }.take(12).forEach { a ->
@@ -176,7 +198,10 @@ class PolisNode(
                 }
             }
             val connected = channelsLock.withLock { channels.size }
-            delay(if (connected == 0) 90_000 else 10 * 60_000)
+            // Espera en tramos cortos para reaccionar enseguida si se activa Tor.
+            val wait = if (connected == 0) 90_000L else 10 * 60_000L
+            var waited = 0L
+            while (waited < wait && !torOn) { delay(5_000); waited += 5_000 }
         }
     }
 
@@ -196,8 +221,12 @@ class PolisNode(
     }
 
     private fun selfAddresses(): List<String> {
-        val st = state.value
-        return (listOfNotNull(st.publicAddress) + transport.localAddresses().map { it.toString() }).distinct()
+        val local = transport.localAddresses().map { it.toString() }
+        if (torOn) {
+            val onion = anonymity?.onionAddress?.let { PeerAddress(it, Addresses.ONION_PORT).toString() }
+            return (listOfNotNull(onion) + local.filter { allowed(it) }).distinct()
+        }
+        return (listOfNotNull(state.value.publicAddress) + local).distinct()
     }
 
     // ------------------------------------------------------------------ identidad
@@ -307,7 +336,7 @@ class PolisNode(
             saveIdentity()
         }
         publish(p, TxKind.JOIN, PolisJson.encodeToString(JoinRequest.serializer(), JoinRequest(orgId, sealed.b64())))
-        if (token.isNotBlank()) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
+        if (token.isNotBlank() && !torOn) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
     }
 
     private suspend fun lookupNow(r: Rendezvous, topic: ByteArray) {
@@ -484,9 +513,9 @@ class PolisNode(
                 saveIdentity()
             }
         }
-        rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
+        if (!torOn) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
         val st = state.value
-        val peers = (selfAddresses() + st.knownAddresses).distinct().take(10)
+        val peers = (selfAddresses() + st.knownAddresses).filter { allowed(it) }.distinct().take(10)
         return InviteCode(orgId, org.name, org.orgBoxPub, peers, token).encode()
     }
 
@@ -504,12 +533,16 @@ class PolisNode(
     /** Conecta y atiende la conexión hasta que se cierra: lanzar siempre en una corrutina aparte. */
     private suspend fun dial(address: PeerAddress) {
         val key = address.toString()
+        if (!allowed(key)) return
+        if (key in selfAddresses()) return
+        val onion = Addresses.isOnion(address.host)
         val skip = channelsLock.withLock {
             if (channels.values.any { it.remote.toString() == key } || key in dialing) true else { dialing += key; false }
         }
         if (skip) return
         try {
-            val conn = withTimeout(10_000) { transport.connect(address) }
+            // Por Tor, establecer el circuito hasta un servicio .onion puede tardar hasta un minuto.
+            val conn = withTimeout(if (onion) 120_000 else 10_000) { transport.connect(address) }
             channelsLock.withLock { dialing -= key }
             handleConnection(conn, initiator = true)
         } catch (_: Throwable) {
@@ -520,7 +553,7 @@ class PolisNode(
     private suspend fun handleConnection(conn: Connection, initiator: Boolean) {
         val me = identity ?: run { conn.close(); return }
         val ch = try {
-            withTimeout(15_000) { SecureChannel.handshake(conn, me, initiator) }
+            withTimeout(60_000) { SecureChannel.handshake(conn, me, initiator) }
         } catch (_: Throwable) {
             conn.close(); return
         }
@@ -541,7 +574,7 @@ class PolisNode(
         refreshPeers()
         try {
             ch.send(Wire.Tips(mutex.withLock { tangle.tips() }))
-            ch.send(Wire.Peers((selfAddresses() + mutex.withLock { knownAddresses.toList() }).distinct().take(50)))
+            ch.send(Wire.Peers((selfAddresses() + mutex.withLock { knownAddresses.toList() }).filter { allowed(it) }.distinct().take(50)))
             // Cada mensaje se atiende en su propia corrutina para que el bucle de lectura
             // nunca se bloquee enviando (evita interbloqueos con búferes TCP llenos).
             coroutineScope {

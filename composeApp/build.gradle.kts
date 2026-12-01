@@ -49,6 +49,8 @@ android {
         targetSdk = 35
         versionCode = (findProperty("polis.versionCode") as String?)?.toInt() ?: 1
         versionName = (findProperty("polis.versionName") as String?) ?: "0.1.0"
+        // Móviles reales (ARM). Reduce el tamaño del APK: Tor y el OCR llevan librerías nativas.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     // Clave de PRUEBAS fija (no apta para publicar en tiendas): permite actualizar
     // la app sin desinstalar y sin perder la identidad.
