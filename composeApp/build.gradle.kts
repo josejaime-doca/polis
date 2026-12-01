@@ -29,6 +29,11 @@ kotlin {
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.core)
             implementation(libs.kotlinx.coroutines.android)
+            implementation(libs.kotlinx.coroutines.play)
+            implementation(libs.mlkit.docscanner)
+            implementation(libs.mlkit.text)
+            implementation(libs.code.scanner)
+            implementation(libs.zxing.core)
         }
     }
 }

@@ -9,9 +9,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import net.polis.core.FileStorage
+import net.polis.core.MainlineDht
 import net.polis.core.PolisNode
 import net.polis.core.TcpTransport
 import net.polis.core.UdpDiscovery
+import net.polis.core.UpnpPortMapper
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -22,6 +24,8 @@ import javax.crypto.spec.GCMParameterSpec
 class PolisApplication : Application() {
     lateinit var node: PolisNode
         private set
+    lateinit var background: BackgroundController
+        private set
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onCreate() {
@@ -30,8 +34,14 @@ class PolisApplication : Application() {
         multicastLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
             ?.createMulticastLock("polis-discovery")?.apply { setReferenceCounted(false); acquire() }
         val storage = FileStorage(File(filesDir, "polis"), KeystoreCipher)
-        node = PolisNode(storage, TcpTransport(), UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default))
+        node = PolisNode(
+            storage, TcpTransport(), UdpDiscovery(), CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            rendezvous = MainlineDht(), portMapper = UpnpPortMapper(),
+        )
         node.start()
+        background = BackgroundController(this)
+        background.refresh()
+        background.startIfWanted()
     }
 }
 

@@ -82,7 +82,9 @@ actual object Ring {
         return RingSignature(scalar(c[0]!!).b64(), s.map { scalar(it!!).b64() }, imageBytes.b64())
     }
 
-    actual fun verify(message: ByteArray, ring: List<ByteArray>, sig: RingSignature, context: ByteArray): Boolean = try {
+    actual fun verify(message: ByteArray, ring: List<ByteArray>, sig: RingSignature, context: ByteArray): Boolean = verifyInner(message, ring, sig, context)
+
+    private fun verifyInner(message: ByteArray, ring: List<ByteArray>, sig: RingSignature, context: ByteArray): Boolean { return try {
         if (ring.isEmpty() || sig.s.size != ring.size) false else {
             val pts = ring.map { curve.decodePoint(it) }
             val rh = ringHash(ring, context)
@@ -104,6 +106,5 @@ actual object Ring {
         }
     } catch (_: Exception) {
         false
-    }
-
+    } }
 }
