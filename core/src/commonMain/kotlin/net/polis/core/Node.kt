@@ -97,6 +97,10 @@ class PolisNode(
     private val chunkWaiters = HashMap<String, MutableSet<SecureChannel>>()
     private var networkJob: Job? = null
     private val maintaining = Mutex()
+    /** Los recálculos de estado van en orden: uno lento nunca pisa con datos viejos a otro más nuevo. */
+    private val recomputeLock = Mutex()
+    private var version = 0L
+    private var appliedVersion = -1L
     private val maintenanceAttempts = HashMap<String, Long>()
 
     private val torOn: Boolean get() = anonymity?.enabled == true
@@ -270,7 +274,9 @@ class PolisNode(
         startNetwork()
     }
 
+    /** Llamar siempre con [mutex] tomado. */
     private fun saveIdentity() {
+        version++
         identity?.let { storage.saveIdentity(encodeJson(Identity.serializer(), it)) }
     }
 
@@ -808,6 +814,7 @@ class PolisNode(
                     is Tangle.AddResult.Added -> mutex.withLock {
                         for (id in res.ids) tangle[id]?.let { storage.appendTx(it.wire()) }
                         added += res.ids
+                        version++
                     }
                     is Tangle.AddResult.MissingParents -> missing += res.missing
                     Tangle.AddResult.Invalid -> invalid++
@@ -966,6 +973,7 @@ class PolisNode(
         mutex.withLock {
             tangle.add(tx, validate = false)
             storage.appendTx(tx.wire())
+            version++
         }
         recompute()
         broadcast(Wire.Tips(listOf(tx.id())))
@@ -974,8 +982,10 @@ class PolisNode(
 
     // ------------------------------------------------------------------ estado
 
-    private suspend fun recompute() {
-        val (ordered, me, count) = mutex.withLock { Triple(tangle.ordered(), identity, tangle.size) }
+    private suspend fun recompute() = recomputeLock.withLock {
+        val (snapshot, ordered, me) = mutex.withLock { Triple(version, tangle.ordered(), identity) }
+        if (snapshot == appliedVersion) return@withLock
+        val count = ordered.size
         val (reg, orgs) = withContext(Dispatchers.Default) {
             val reg = StateBuilder.registry(ordered)
             if (me == null) return@withContext reg to emptyMap<String, OrgView>()
@@ -1013,5 +1023,6 @@ class PolisNode(
             it.copy(ready = true, identity = updatedIdentity, registry = reg, orgs = orgs, pendingRequests = pending,
                 conversations = conversations, txCount = count)
         }
+        appliedVersion = snapshot
     }
 }
