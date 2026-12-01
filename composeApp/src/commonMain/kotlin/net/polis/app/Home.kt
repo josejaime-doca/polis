@@ -1,0 +1,395 @@
+package net.polis.app
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.HowToVote
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import net.polis.core.Perm
+import net.polis.core.RolePresets
+import net.polis.core.shortId
+
+// ====================================================================== alta
+
+@Composable
+fun OnboardingScreen(ui: Ui) {
+    var handle by remember { mutableStateOf("") }
+    var restore by remember { mutableStateOf(false) }
+    Scaffold(snackbarHost = { SnackbarHost(ui.snackbar) }, containerColor = Color.White) { pad ->
+        Column(
+            Modifier.padding(pad).padding(24.dp).fillMaxSize().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Spacer(Modifier.heightIn(min = 24.dp))
+            Icon(Icons.Filled.HowToVote, null, Modifier.size(56.dp), tint = Ink)
+            Text("Polis", style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Bold)
+            Text("Organízate sin servidores. Todo viaja cifrado de móvil a móvil.", style = MaterialTheme.typography.bodyLarge)
+            OutlinedTextField(
+                value = handle, onValueChange = { handle = it.take(25) },
+                label = { Text("Elige tu @usuario") }, prefix = { Text("@") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Hint("Tus claves se generan en este dispositivo y nadie más las tiene. Haz una copia de seguridad desde la pestaña Red.")
+            Button(onClick = { ui.act { ui.node.createIdentity(handle) } }, enabled = !ui.busy && handle.length >= 3, modifier = Modifier.fillMaxWidth()) {
+                Text(if (ui.busy) "Generando claves…" else "Crear identidad")
+            }
+            TextButton(onClick = { restore = true }, modifier = Modifier.fillMaxWidth()) { Text("Restaurar una copia de seguridad") }
+        }
+    }
+    if (restore) RestoreDialog(ui) { restore = false }
+}
+
+@Composable
+private fun RestoreDialog(ui: Ui, onDismiss: () -> Unit) {
+    var content by remember { mutableStateOf<String?>(null) }
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Restaurar identidad") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { ui.act { content = ui.platform.loadTextFile() } }) {
+                    Text(if (content == null) "Elegir archivo .polis" else "Archivo cargado ✓")
+                }
+                OutlinedTextField(password, { password = it }, label = { Text("Contraseña de la copia") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation())
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { val c = content!!; ui.act { ui.node.restoreBackup(c, password); onDismiss() } },
+                enabled = content != null && password.isNotEmpty() && !ui.busy) { Text("Restaurar") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
+}
+
+// ====================================================================== inicio
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(ui: Ui, screen: Screen) {
+    Scaffold(
+        containerColor = Color.White,
+        topBar = {
+            TopAppBar(
+                title = { Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.HowToVote, null, Modifier.size(26.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Polis", fontWeight = FontWeight.Bold)
+                } },
+                actions = { Text("@${ui.st.identity?.handle}", modifier = Modifier.padding(end = 16.dp), style = MaterialTheme.typography.labelLarge) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = Color.White) {
+                NavigationBarItem(selected = screen == Screen.Home, onClick = { ui.nav.root(Screen.Home) },
+                    icon = { Icon(Icons.Filled.Groups, null) }, label = { Text("Organizaciones") })
+                NavigationBarItem(selected = screen == Screen.Network, onClick = { ui.nav.root(Screen.Network) },
+                    icon = { Icon(Icons.Filled.Hub, null) }, label = { Text("Red (${ui.st.peers.size})") })
+            }
+        },
+        snackbarHost = { SnackbarHost(ui.snackbar) },
+    ) { pad ->
+        Box(Modifier.padding(pad)) {
+            if (screen == Screen.Network) NetworkTab(ui) else OrgListTab(ui)
+        }
+    }
+    BackgroundPrompt(ui)
+}
+
+/** Si Android no deja sincronizar en segundo plano, lo dice una vez y ofrece activarlo. */
+@Composable
+private fun BackgroundPrompt(ui: Ui) {
+    val status by ui.platform.backgroundStatus.collectAsState()
+    var dismissed by rememberSaveable { mutableStateOf(false) }
+    if (status != BackgroundStatus.NEEDS_PERMISSION || dismissed) return
+    AlertDialog(
+        onDismissRequest = { dismissed = true },
+        icon = { Icon(Icons.Filled.Sync, null) },
+        title = { Text("Activa el segundo plano") },
+        text = {
+            Text("Para recibir mensajes, votaciones y solicitudes con la app cerrada, Polis necesita permiso para mostrar notificaciones " +
+                "y no ser detenido por el ahorro de batería. Sin servidores, tu móvil es parte de la red.")
+        },
+        confirmButton = { TextButton(onClick = { dismissed = true; ui.platform.enableBackground() }) { Text("Activar") } },
+        dismissButton = { TextButton(onClick = { dismissed = true }) { Text("Ahora no") } },
+    )
+}
+
+@Composable
+private fun OrgListTab(ui: Ui) {
+    var showCreate by remember { mutableStateOf(false) }
+    var showJoin by remember { mutableStateOf(false) }
+    val myOrgs = ui.st.orgs.values.filter { it.isMember(ui.me) }.sortedBy { it.name }
+    val bg by ui.platform.backgroundStatus.collectAsState()
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (bg == BackgroundStatus.NEEDS_PERMISSION) item {
+            OutlinedCard(Modifier.fillMaxWidth().clickable { ui.platform.enableBackground() }) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Sync, null, tint = MaterialTheme.colorScheme.tertiary)
+                    Spacer(Modifier.width(10.dp))
+                    Text("El segundo plano está limitado. Toca para activarlo.", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { showCreate = true }, enabled = !ui.busy) { Text("Crear organización") }
+                OutlinedButton(onClick = { showJoin = true }, enabled = !ui.busy) { Text("Unirme") }
+            }
+        }
+        if (myOrgs.isEmpty() && ui.st.pendingRequests.isEmpty()) {
+            item { Hint("Aún no perteneces a ninguna organización. Crea una o únete con un código o QR de invitación.") }
+        }
+        items(myOrgs, key = { it.orgId }) { org ->
+            OutlinedCard(Modifier.fillMaxWidth().clickable { ui.nav.go(Screen.Org(org.orgId)) }) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OrgBadge(ui, org)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("#${org.name}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        if (org.description.isNotBlank()) Text(org.description, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                        val role = org.roleOf(ui.me)?.name ?: ""
+                        val openPolls = org.polls.count { it.isOpen(net.polis.core.nowMillis()) }
+                        Text(
+                            listOfNotNull(role, "${org.members.size} miembros", if (openPolls > 0) "$openPolls votaciones abiertas" else null)
+                                .filter { it.isNotBlank() }.joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (org.pendingJoins.isNotEmpty() && org.can(ui.me, Perm.MANAGE_MEMBERS)) {
+                            Text("${org.pendingJoins.size} solicitudes pendientes", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+        if (ui.st.pendingRequests.isNotEmpty()) {
+            item { SectionTitle("Solicitudes enviadas") }
+            items(ui.st.pendingRequests.entries.toList(), key = { it.key }) { (_, name) ->
+                ListItem(headlineContent = { Text("#$name") }, supportingContent = { Text("Esperando a que la administración te admita") })
+            }
+        }
+    }
+    if (showCreate) CreateOrgDialog(ui) { showCreate = false }
+    if (showJoin) JoinDialog(ui) { showJoin = false }
+}
+
+@Composable
+private fun CreateOrgDialog(ui: Ui, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var political by remember { mutableStateOf(true) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Nueva organización") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(name, { name = it.take(33) }, label = { Text("#nombre") }, prefix = { Text("#") }, singleLine = true)
+                OutlinedTextField(description, { description = it.take(2000) }, label = { Text("Descripción") }, minLines = 2)
+                Text("Estructura de cargos", style = MaterialTheme.typography.labelLarge)
+                ChoiceRow("Política (Presidencia, Secretaría General, Tesorería…)", political) { political = true }
+                ChoiceRow("Genérica (Coordinación, Junta, Miembro…)", !political) { political = false }
+                Hint("Quedarás como administración. El color y el logo se cambian después en Ajustes.")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                ui.act { ui.node.createOrg(name, description, if (political) RolePresets.political else RolePresets.generic) }
+                onDismiss()
+            }, enabled = name.length >= 3) { Text("Crear") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
+}
+
+@Composable
+private fun JoinDialog(ui: Ui, onDismiss: () -> Unit) {
+    var code by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Unirme a una organización") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { ui.act { ui.platform.scanQr()?.let { code = it.trim() } } }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.QrCodeScanner, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Escanear QR")
+                }
+                OutlinedTextField(code, { code = it.trim() }, label = { Text("o pega el código") }, minLines = 2, maxLines = 4)
+                OutlinedTextField(note, { note = it.take(500) }, label = { Text("Mensaje para la administración") }, minLines = 2)
+                Hint("Tu solicitud viaja cifrada: solo la organización puede leerla.")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { ui.act { ui.node.acceptInvite(code, note) }; onDismiss() }, enabled = code.startsWith("polis1:")) { Text("Enviar solicitud") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
+}
+
+// ====================================================================== red
+
+@Composable
+private fun NetworkTab(ui: Ui) {
+    var address by remember { mutableStateOf("") }
+    var backup by remember { mutableStateOf(false) }
+    val st = ui.st
+    val bg by ui.platform.backgroundStatus.collectAsState()
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Lock, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Red sin servidores", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Hint("Este móvil guarda y reenvía trozos cifrados para los demás. Ninguno puede leer lo que no le corresponde.")
+                    Spacer(Modifier.height(8.dp))
+                    Text("Huella: ${shortId(ui.me)} · ${st.txCount} transacciones", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Sincronizar en segundo plano", style = MaterialTheme.typography.titleSmall)
+                    Hint(when (bg) {
+                        BackgroundStatus.ACTIVE -> "Activo"
+                        BackgroundStatus.NEEDS_PERMISSION -> "Limitado por Android: toca Activar"
+                        BackgroundStatus.OFF -> "Desactivado: solo sincroniza con la app abierta"
+                    })
+                }
+                if (bg == BackgroundStatus.NEEDS_PERMISSION) TextButton(onClick = { ui.platform.enableBackground() }) { Text("Activar") }
+                Switch(checked = bg != BackgroundStatus.OFF, onCheckedChange = { if (it) ui.platform.enableBackground() else ui.platform.disableBackground() })
+            }
+        }
+        item { HorizontalDivider() }
+        item { SectionTitle("Internet") }
+        item {
+            Hint(st.internetStatus.ifBlank { "Buscando en la DHT pública…" })
+            Text(
+                st.publicAddress?.let { "Accesible desde internet en $it (puerto abierto con UPnP)" }
+                    ?: "Sin puerto abierto: se conecta a través de otros miembros accesibles.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (st.observedIps.isNotEmpty()) Text("IP pública: ${st.observedIps.joinToString()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+        }
+        item { SectionTitle("Mis direcciones") }
+        if (st.localAddresses.isEmpty()) item { Hint("Sin red") }
+        items(st.localAddresses) { a ->
+            SelectionContainer { Text(a, fontFamily = FontFamily.Monospace, modifier = Modifier.clickable { ui.platform.copyText(a) }) }
+        }
+        item { SectionTitle("Conectados ahora (${st.peers.size})") }
+        if (st.peers.isEmpty()) item { Hint("Buscando nodos en la Wi-Fi y en internet…") }
+        items(st.peers, key = { it.peerId }) { p ->
+            ListItem(headlineContent = { Text("@${p.handle}") }, supportingContent = { Text(p.address, fontFamily = FontFamily.Monospace) })
+        }
+        item {
+            SectionTitle("Añadir nodo manualmente")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(address, { address = it.trim() }, label = { Text("ip:puerto") }, singleLine = true, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = { ui.act { ui.node.addPeer(address) }; address = "" }, enabled = !ui.busy && address.isNotBlank()) { Text("Conectar") }
+            }
+        }
+        item { HorizontalDivider() }
+        item {
+            SectionTitle("Copia de seguridad")
+            Hint("Guarda tu identidad (claves incluidas) cifrada con una contraseña. Sin ella, si pierdes el móvil pierdes tu @usuario.")
+            OutlinedButton(onClick = { backup = true }) { Text("Exportar copia de seguridad") }
+        }
+        if (st.knownAddresses.isNotEmpty()) {
+            item { SectionTitle("Nodos conocidos (${st.knownAddresses.size})") }
+            items(st.knownAddresses.take(30)) { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+    if (backup) BackupDialog(ui) { backup = false }
+}
+
+@Composable
+private fun BackupDialog(ui: Ui, onDismiss: () -> Unit) {
+    var p1 by remember { mutableStateOf("") }
+    var p2 by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Copia de seguridad") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(p1, { p1 = it }, label = { Text("Contraseña (mín. 8)") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                OutlinedTextField(p2, { p2 = it }, label = { Text("Repítela") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                Hint("Si olvidas la contraseña, la copia no se puede abrir. Nadie puede recuperarla.")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                ui.act {
+                    val data = ui.node.exportBackup(p1)
+                    val name = "polis-${ui.st.identity?.handle}.polis"
+                    if (ui.platform.saveFile(name, "application/octet-stream", data.encodeToByteArray())) ui.snackbar.showSnackbar("Copia guardada")
+                    onDismiss()
+                }
+            }, enabled = p1.length >= 8 && p1 == p2 && !ui.busy) { Text("Guardar") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
+}
