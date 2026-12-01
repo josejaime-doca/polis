@@ -554,14 +554,21 @@ class PolisNode(
         scope.launch { dial(a) }
     }
 
-    private suspend fun isBanned(host: String) = channelsLock.withLock {
-        val until = banned[host] ?: return@withLock false
-        if (until < nowMillis()) { banned.remove(host); false } else true
+    /**
+     * Los vetos son por dirección, salvo en conexiones locales del propio dispositivo (Tor las entrega
+     * todas como 127.0.0.1): ahí se veta la identidad, para no bloquear a todos los nodos .onion a la vez.
+     */
+    private fun banKey(host: String, peerId: String?): String =
+        if (host == "127.0.0.1" || host == "::1" || host == "0:0:0:0:0:0:0:1") "id:${peerId.orEmpty()}" else host
+
+    private suspend fun isBanned(key: String) = channelsLock.withLock {
+        val until = banned[key] ?: return@withLock false
+        if (until < nowMillis()) { banned.remove(key); false } else true
     }
 
     private suspend fun acceptIncoming(conn: Connection) {
         // Con Tor, por internet solo se entra por la .onion (llega como 127.0.0.1) o desde la red local.
-        val reject = !allowed(conn.remote.toString()) || isBanned(conn.remote.host) ||
+        val reject = !allowed(conn.remote.toString()) || isBanned(banKey(conn.remote.host, null)) ||
             channelsLock.withLock { (incoming >= MAX_INCOMING).also { full -> if (!full) incoming++ } }
         if (reject) { conn.close(); return }
         try {
@@ -574,7 +581,7 @@ class PolisNode(
     /** Conecta y atiende la conexión hasta que se cierra: lanzar siempre en una corrutina aparte. */
     private suspend fun dial(address: PeerAddress) {
         val key = address.toString()
-        if (!allowed(key) || key in selfAddresses() || isBanned(address.host)) return
+        if (!allowed(key) || key in selfAddresses() || isBanned(banKey(address.host, null))) return
         val onion = Addresses.isOnion(address.host)
         val skip = channelsLock.withLock {
             if (channels.values.any { it.remote.toString() == key } || key in dialing) true else { dialing += key; false }
@@ -597,6 +604,7 @@ class PolisNode(
         } catch (_: Throwable) {
             conn.close(); return
         }
+        if (isBanned(banKey(ch.remote.host, ch.peerId))) { ch.close(); return }
         // Si ya hay canal con ese nodo, se queda el que inició la clave menor (decisión simétrica).
         val keep = channelsLock.withLock {
             val existing = channels[ch.peerId]
@@ -622,7 +630,8 @@ class PolisNode(
             coroutineScope {
                 while (true) {
                     val msg = ch.receive() ?: break
-                    val ok = channelsLock.withLock { limiters[ch]?.first?.tryTake() ?: false }
+                    // Sin limitador el canal ya se está cerrando: no es motivo de veto.
+                    val ok = channelsLock.withLock { limiters[ch]?.first?.tryTake() ?: true }
                     if (!ok) { ban(ch); break }
                     launch { runCatching { onMessage(ch, msg) } }
                 }
@@ -641,7 +650,7 @@ class PolisNode(
 
     /** Veta temporalmente la dirección de un nodo que abusa (inunda o envía datos no válidos). */
     private suspend fun ban(ch: SecureChannel) {
-        channelsLock.withLock { banned[ch.remote.host] = nowMillis() + BAN_MS }
+        channelsLock.withLock { banned[banKey(ch.remote.host, ch.peerId)] = nowMillis() + BAN_MS }
         ch.close()
     }
 
@@ -733,7 +742,7 @@ class PolisNode(
             }
         }
         // Quien envía basura o inunda con transacciones queda vetado un tiempo.
-        val withinLimit = added.isEmpty() || channelsLock.withLock { limiters[from]?.second?.tryTake(added.size.toDouble()) ?: false }
+        val withinLimit = added.isEmpty() || channelsLock.withLock { limiters[from]?.second?.tryTake(added.size.toDouble()) ?: true }
         if (invalid > 5 || !withinLimit) { ban(from); return }
         if (missing.isNotEmpty()) from.send(Wire.GetTx(missing.take(200)))
         if (added.isNotEmpty()) {
