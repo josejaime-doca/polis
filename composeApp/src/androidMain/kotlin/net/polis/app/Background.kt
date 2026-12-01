@@ -130,12 +130,20 @@ class SyncService : Service() {
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) continue
+            // En la pantalla de bloqueo del móvil solo se ve "Polis: novedades", sin el nombre de la organización.
+            val public = Notification.Builder(this, CHANNEL_NEWS)
+                .setSmallIcon(R.drawable.ic_stat_polis)
+                .setContentTitle("Polis")
+                .setContentText("Tienes novedades")
+                .build()
             getSystemService(NotificationManager::class.java).notify(
                 org.orgId.hashCode(),
                 Notification.Builder(this, CHANNEL_NEWS)
                     .setSmallIcon(R.drawable.ic_stat_polis)
                     .setContentTitle("#${org.name}")
                     .setContentText(news.joinToString(", ").replaceFirstChar { it.uppercase() })
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setPublicVersion(public)
                     .setContentIntent(openApp())
                     .setAutoCancel(true)
                     .build(),

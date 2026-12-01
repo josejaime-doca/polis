@@ -23,16 +23,34 @@ jobs:
         run: ./gradlew --no-daemon :core:jvmTest --rerun
       - name: Leer versión
         run: echo "VERSION=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
-      - name: Compilar APK
+      - name: Clave de firma
+        env:
+          KEYSTORE_B64: ${{ secrets.POLIS_KEYSTORE_B64 }}
         run: |
-          ./gradlew --no-daemon :composeApp:assembleDebug -Ppolis.versionName="$VERSION" -Ppolis.versionCode="${{ github.run_number }}"
-          cp composeApp/build/outputs/apk/debug/composeApp-debug.apk "polis-$VERSION.apk"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/polis.jks"
+            echo "POLIS_KEYSTORE_FILE=$RUNNER_TEMP/polis.jks" >> "$GITHUB_ENV"
+            echo "SIGNING=release" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Sin secreto POLIS_KEYSTORE_B64: se firma con la clave de pruebas"
+            echo "SIGNING=pruebas" >> "$GITHUB_ENV"
+          fi
+      - name: Compilar APK
+        env:
+          POLIS_KEYSTORE_PASSWORD: ${{ secrets.POLIS_KEYSTORE_PASSWORD }}
+          POLIS_KEY_ALIAS: ${{ secrets.POLIS_KEY_ALIAS }}
+          POLIS_KEY_PASSWORD: ${{ secrets.POLIS_KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon :composeApp:assembleRelease -Ppolis.versionName="$VERSION" -Ppolis.versionCode="${{ github.run_number }}"
+          cp composeApp/build/outputs/apk/release/composeApp-release.apk "polis-$VERSION.apk"
+          sha256sum "polis-$VERSION.apk" > "polis-$VERSION.apk.sha256"
+          rm -f "$RUNNER_TEMP/polis.jks"
       - name: Publicar release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" "polis-$VERSION.apk" \
+          gh release create "v$VERSION" "polis-$VERSION.apk" "polis-$VERSION.apk.sha256" \
             --target "$GITHUB_SHA" \
-            --title "Polis $VERSION (pruebas)" \
+            --title "Polis $VERSION ($SIGNING)" \
             --prerelease \
             --notes-file .github/release-notes.md

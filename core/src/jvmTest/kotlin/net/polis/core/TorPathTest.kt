@@ -79,9 +79,8 @@ class TorPathTest {
                 while (a.state.value.orgs[orgId]!!.pendingJoins.none { it.identity == bId }) delay(100)
                 assertEquals(1, b.state.value.peers.size)
                 assertTrue(b.state.value.peers.single().address.startsWith("127.0.0.1"))
-                // Una IP pública no se marca en modo Tor.
-                b.addPeer("8.8.8.8:47470")
-                delay(1000)
+                // En modo Tor no se permite conectar a una IP pública (revelaría la propia).
+                assertTrue(runCatching { b.addPeer("8.8.8.8:47470") }.isFailure)
                 assertEquals(1, b.state.value.peers.size)
             } finally {
                 a.stop(); b.stop(); socks.close(); scope.cancel()

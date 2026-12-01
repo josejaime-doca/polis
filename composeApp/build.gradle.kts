@@ -54,14 +54,23 @@ android {
         // Móviles reales (ARM). Reduce el tamaño del APK: Tor y el OCR llevan librerías nativas.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
-    // Clave de PRUEBAS fija (no apta para publicar en tiendas): permite actualizar
-    // la app sin desinstalar y sin perder la identidad.
     signingConfigs {
+        // Clave de PRUEBAS (pública en el repositorio): solo para compilaciones de desarrollo.
         getByName("debug") {
             storeFile = file("debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        // Clave de PUBLICACIÓN: privada, llega por variables de entorno (secretos de GitHub).
+        val ks = System.getenv("POLIS_KEYSTORE_FILE")
+        if (!ks.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ks)
+                storePassword = System.getenv("POLIS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("POLIS_KEY_ALIAS") ?: "polis"
+                keyPassword = System.getenv("POLIS_KEY_PASSWORD") ?: System.getenv("POLIS_KEYSTORE_PASSWORD")
+            }
         }
     }
     packaging {
@@ -70,7 +79,12 @@ android {
         }
     }
     buildTypes {
-        getByName("release") { isMinifyEnabled = false }
+        getByName("release") {
+            // Compilación de publicación: no depurable (no se puede inspeccionar ni extraer datos por USB).
+            isDebuggable = false
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -98,6 +98,7 @@ class MainActivity : FragmentActivity(), PlatformActions {
     override fun onStart() {
         super.onStart()
         AppVisibility.visible = true
+        SafeFiles.cleanShared(cacheDir, maxAgeMs = 10 * 60_000L)
         app.lock.onForeground()
     }
 
@@ -188,11 +189,15 @@ class MainActivity : FragmentActivity(), PlatformActions {
     }
 
     override fun openFile(name: String, mime: String, bytes: ByteArray) {
+        // Los archivos vienen de otras personas: nunca se abren instaladores ni ejecutables.
+        if (SafeFiles.isDangerous(name, mime)) {
+            Toast.makeText(this, "Por seguridad, Polis no abre este tipo de archivo", Toast.LENGTH_LONG).show()
+            return
+        }
         val dir = File(cacheDir, "shared").apply { mkdirs() }
-        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "archivo" }
-        val f = File(dir, safe).apply { writeBytes(bytes) }
+        val f = File(dir, SafeFiles.safeName(name)).apply { writeBytes(bytes) }
         val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
-        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, SafeFiles.viewMime(name, mime)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         runCatching { startActivity(Intent.createChooser(intent, name)) }
             .onFailure { Toast.makeText(this, "No hay ninguna app para abrir este archivo", Toast.LENGTH_SHORT).show() }
     }
