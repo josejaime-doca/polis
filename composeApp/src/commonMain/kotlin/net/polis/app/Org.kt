@@ -21,7 +21,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -36,13 +35,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -76,25 +71,23 @@ fun OrgScreen(ui: Ui, orgId: String) {
     val org = ui.st.orgs[orgId]
     var tab by rememberSaveable(orgId) { mutableStateOf(OrgTab.DEBATES) }
     OrgTheme(org) {
-        Scaffold(
-            containerColor = Color.White,
+        PolisScaffold(
+            ui,
             topBar = {
-                TopAppBar(
+                BackTopBar(
+                    onBack = { ui.nav.back() },
                     title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (org != null) { OrgBadge(ui, org, 32.dp); Spacer(Modifier.width(10.dp)) }
                             Text("#${org?.name ?: "…"}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     },
-                    navigationIcon = { IconButton(onClick = { ui.nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 )
             },
-            snackbarHost = { SnackbarHost(ui.snackbar) },
         ) { pad ->
             if (org == null || !org.isMember(ui.me)) {
                 Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) { Text("Ya no perteneces a esta organización") }
-                return@Scaffold
+                return@PolisScaffold
             }
             val tabs = OrgTab.entries.filter {
                 when (it) {

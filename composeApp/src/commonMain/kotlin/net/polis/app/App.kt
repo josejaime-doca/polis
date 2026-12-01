@@ -5,7 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,8 +19,15 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -228,6 +237,24 @@ fun PolisApp(node: PolisNode, platform: PlatformActions, nav: Navigator) {
 }
 
 // ---------------------------------------------------------------- piezas comunes
+
+/** Barra superior blanca con botón de volver, común a todas las pantallas interiores. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BackTopBar(onBack: () -> Unit, title: @Composable () -> Unit, actions: @Composable RowScope.() -> Unit = {}) {
+    TopAppBar(
+        title = title,
+        navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
+        actions = actions,
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
+    )
+}
+
+/** Scaffold blanco con los avisos (snackbar) de la app. */
+@Composable
+fun PolisScaffold(ui: Ui, topBar: @Composable () -> Unit = {}, bottomBar: @Composable () -> Unit = {}, content: @Composable (PaddingValues) -> Unit) {
+    Scaffold(containerColor = Color.White, topBar = topBar, bottomBar = bottomBar, snackbarHost = { SnackbarHost(ui.snackbar) }, content = content)
+}
 
 @Composable
 fun ChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {

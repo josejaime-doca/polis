@@ -21,7 +21,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Lock
@@ -40,15 +39,11 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -198,18 +193,16 @@ fun NewEntryScreen(ui: Ui, orgId: String) {
     }
 
     OrgTheme(org) {
-        Scaffold(
-            containerColor = Color.White,
+        PolisScaffold(
+            ui,
             topBar = {
-                TopAppBar(
+                BackTopBar(
+                    onBack = { ui.nav.back() },
                     title = { Text("Nuevo movimiento") },
-                    navigationIcon = { IconButton(onClick = { ui.nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 )
             },
-            snackbarHost = { SnackbarHost(ui.snackbar) },
         ) { pad ->
-            if (org == null) return@Scaffold
+            if (org == null) return@PolisScaffold
             Column(
                 Modifier.padding(pad).imePadding().padding(16.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -288,24 +281,22 @@ fun EntryScreen(ui: Ui, orgId: String, entryId: String) {
     val e = org?.ledger?.firstOrNull { it.id == entryId }
     var voiding by remember { mutableStateOf(false) }
     OrgTheme(org) {
-        Scaffold(
-            containerColor = Color.White,
+        PolisScaffold(
+            ui,
             topBar = {
-                TopAppBar(
+                BackTopBar(
+                    onBack = { ui.nav.back() },
                     title = { Text("Movimiento") },
-                    navigationIcon = { IconButton(onClick = { ui.nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
                     actions = {
                         if (org != null && e != null && !e.voided && org.can(ui.me, Perm.EDIT_ACCOUNTS)) TextButton(onClick = { voiding = true }) { Text("Anular") }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 )
             },
-            snackbarHost = { SnackbarHost(ui.snackbar) },
         ) { pad ->
             val d = e?.data
             if (org == null || e == null || d == null) {
                 Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) { Text("No disponible") }
-                return@Scaffold
+                return@PolisScaffold
             }
             Column(Modifier.padding(pad).padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text((if (d.income) "+" else "−") + money(d.amountCents), style = MaterialTheme.typography.headlineMedium,

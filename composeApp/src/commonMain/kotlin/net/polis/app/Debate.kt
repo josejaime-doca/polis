@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
@@ -27,12 +26,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,25 +56,23 @@ fun DebateScreen(ui: Ui, orgId: String, debateId: String) {
     val listState = rememberLazyListState()
     LaunchedEffect(d?.posts?.size) { if ((d?.posts?.size ?: 0) > 0) listState.animateScrollToItem(d!!.posts.size) }
     OrgTheme(org) {
-        Scaffold(
-            containerColor = Color.White,
+        PolisScaffold(
+            ui,
             topBar = {
-                TopAppBar(
+                BackTopBar(
+                    onBack = { ui.nav.back() },
                     title = { Text(d?.title ?: "…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    navigationIcon = { IconButton(onClick = { ui.nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
                     actions = {
                         if (d != null && org != null && !d.closed && (d.author == ui.me || org.can(ui.me, Perm.MODERATE))) {
                             TextButton(onClick = { ui.act { ui.node.closeDebate(orgId, debateId) } }) { Text("Cerrar mesa") }
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 )
             },
-            snackbarHost = { SnackbarHost(ui.snackbar) },
         ) { pad ->
             if (org == null || d == null) {
                 Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) { Text("Mesa no disponible") }
-                return@Scaffold
+                return@PolisScaffold
             }
             Column(Modifier.padding(pad).fillMaxSize().imePadding()) {
                 LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

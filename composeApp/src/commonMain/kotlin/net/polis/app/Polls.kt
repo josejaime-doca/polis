@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.AlertDialog
@@ -36,13 +35,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -110,8 +105,9 @@ private fun CreatePollDialog(ui: Ui, org: OrgView, onDismiss: () -> Unit) {
     var maxChoices by remember { mutableStateOf(1) }
     var duration by remember { mutableStateOf(DURATIONS[1].second) }
     var minRank by remember { mutableStateOf(0) }
-    val withKeys = org.members.keys.count { org.can(it, Perm.VOTE) && org.rankOf(it) >= minRank && it in org.voteKeys }
-    val withRight = org.members.keys.count { org.can(it, Perm.VOTE) && org.rankOf(it) >= minRank }
+    val census = org.voteCensus(minRank)
+    val withKeys = census.count { it in org.voteKeys }
+    val withRight = census.size
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Nueva votación") },
@@ -172,25 +168,23 @@ fun PollScreen(ui: Ui, orgId: String, pollId: String) {
     val org = ui.st.orgs[orgId]
     val p = org?.polls?.firstOrNull { it.id == pollId }
     OrgTheme(org) {
-        Scaffold(
-            containerColor = Color.White,
+        PolisScaffold(
+            ui,
             topBar = {
-                TopAppBar(
+                BackTopBar(
+                    onBack = { ui.nav.back() },
                     title = { Text("Votación", maxLines = 1) },
-                    navigationIcon = { IconButton(onClick = { ui.nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
                     actions = {
                         if (org != null && p != null && p.isOpen(nowMillis()) && (p.creator == ui.me || org.isAdmin(ui.me))) {
                             TextButton(onClick = { ui.act { ui.node.closePoll(orgId, pollId) } }) { Text("Cerrar ya") }
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
                 )
             },
-            snackbarHost = { SnackbarHost(ui.snackbar) },
         ) { pad ->
             if (org == null || p == null) {
                 Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) { Text("Votación no disponible") }
-                return@Scaffold
+                return@PolisScaffold
             }
             PollBody(ui, org, p, Modifier.padding(pad))
         }
@@ -217,7 +211,14 @@ private fun PollBody(ui: Ui, org: OrgView, p: PollView, modifier: Modifier) {
             },
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (p.secret) Hint("Tu papeleta se publica con una firma de anillo: demuestra que estás en el censo (${p.eligible.size} personas) sin revelar quién eres, e impide votar dos veces.")
+        if (p.secret) {
+            Hint("Tu papeleta se publica con una firma de anillo: demuestra que estás en el censo (${p.eligible.size} personas) sin revelar quién eres, e impide votar dos veces.")
+            val withRight = org.voteCensus(p.minRank).size
+            if (p.eligible.size < withRight) {
+                Text("El censo de esta votación tiene ${p.eligible.size} de $withRight personas con derecho a voto (el resto aún no tenía clave de voto al convocarla).",
+                    color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodySmall)
+            }
+        }
         HorizontalDivider()
 
         val showVoting = open && canVote && (!voted || !p.secret)
@@ -248,7 +249,21 @@ private fun PollBody(ui: Ui, org: OrgView, p: PollView, modifier: Modifier) {
             Hint(if (p.secret) "No estás en el censo de esta votación." else "Tu cargo no tiene derecho a voto en esta votación.")
         }
 
-        Text(if (open) "Recuento provisional" else "Resultado", style = MaterialTheme.typography.titleSmall)
+        Text(
+            when {
+                p.finalized -> "Resultado (recuento fijado al cierre)"
+                open -> "Recuento provisional"
+                else -> "Plazo terminado: pendiente de que se fije el recuento"
+            },
+            style = MaterialTheme.typography.titleSmall,
+        )
+        // Verificación individual: cada votante comprueba que su papeleta está en el recuento final.
+        when (ui.node.myVoteCounted(org.orgId, p)) {
+            true -> Text("Tu papeleta está incluida en el recuento ✓", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            false -> Text("¡Atención! Votaste pero tu papeleta NO se ha incluido en el recuento final. Avisa a la organización.",
+                color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+            null -> Unit
+        }
         val total = p.tallies.sum().coerceAtLeast(1)
         val max = p.tallies.maxOrNull() ?: 0
         p.options.forEachIndexed { i, o ->
@@ -261,7 +276,7 @@ private fun PollBody(ui: Ui, org: OrgView, p: PollView, modifier: Modifier) {
                 LinearProgressIndicator(progress = { n.toFloat() / total }, modifier = Modifier.fillMaxWidth().height(8.dp))
             }
         }
-        val census = if (p.secret) p.eligible.size else org.members.keys.count { org.can(it, Perm.VOTE) && org.rankOf(it) >= p.minRank }
+        val census = if (p.secret) p.eligible.size else org.voteCensus(p.minRank).size
         Text("Participación: ${p.turnout} de $census", style = MaterialTheme.typography.labelMedium)
         if (!p.secret && p.votes.isNotEmpty()) {
             HorizontalDivider()
