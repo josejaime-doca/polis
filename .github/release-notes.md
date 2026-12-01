@@ -11,4 +11,4 @@ Versión de pruebas de Polis. Firmada con una clave de pruebas: las siguientes v
 
 La pestaña *Red* muestra los nodos conectados. Si no se encuentran solos, añade a mano la dirección `ip:puerto` que aparece en *Mis direcciones* del otro móvil.
 
-Fase 1: solo red local (o direcciones IPv6 o con puerto abierto), y sincroniza con la app abierta.
+**Novedades 0.2.0:** conexión por internet sin servidores (DHT pública + UPnP), segundo plano, votaciones secretas o nominales, contabilidad con escáner de facturas y autodetección de campos, invitaciones por QR, copia de seguridad, nuevo icono, tema blanco y color/logo por organización.

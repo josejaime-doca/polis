@@ -4,33 +4,35 @@ Herramienta para organizaciones (políticas o de cualquier tipo) **sin servidore
 Cada móvil es un nodo: guarda y comparte transacciones firmadas (un *tangle*) y
 trozos de archivos cifrados, al estilo torrent.
 
-## Estado (fase 1: núcleo)
+## Funciones
 
-- **Identidad** `@usuario`: claves Ed25519 (firma) y X25519 (cifrado) generadas en el móvil;
-  en Android se guardan cifradas con una clave del Android Keystore.
-- **Tangle**: cada transacción aprueba 1–2 anteriores, lleva prueba de trabajo anti-spam y firma.
-  El registro de `@usuarios` y `#organizaciones` se resuelve con un orden determinista
-  (gana el primero en el grafo).
-- **Organizaciones** `#nombre`: quien la crea queda como administración. Cargos con rango y
-  permisos (preset político: Presidencia, Secretaría General, Secretaría de Organización,
-  Tesorería, Portavoz, Comisión Ejecutiva, Militante, Simpatizante; o genérico).
-- **Privacidad**: todo el contenido interno va cifrado con la clave de la organización
-  (ChaCha20-Poly1305). Cada miembro usa un seudónimo distinto por organización, así que
-  desde fuera no se ve quién pertenece a qué. Al expulsar a alguien la clave rota.
-- **Mesas de debate** con adjuntos: fotos (10 MB), documentos (25 MB), vídeos cortos (40 MB),
-  troceados en bloques de 256 KB cifrados e identificados por su hash.
-- **Red P2P**: canal cifrado y autenticado (X25519 + Ed25519 + ChaCha20-Poly1305),
-  descubrimiento automático en la Wi-Fi local, conexión manual por `ip:puerto`
-  e invitaciones `polis1:…`. Los nodos que no son miembros retransmiten sin poder leer.
+- **Identidad** `@usuario`: claves Ed25519/X25519 generadas en el móvil, guardadas con el Android Keystore.
+  Copia de seguridad cifrada con contraseña (scrypt + ChaCha20-Poly1305).
+- **Tangle**: transacciones firmadas que aprueban 1–2 anteriores, con prueba de trabajo anti-spam.
+  Registro de `@usuarios` y `#organizaciones` (gana el primero en el grafo).
+- **Organizaciones**: cargos con rango y permisos (preset político o genérico), color y logo propios.
+  Cada miembro usa un seudónimo por organización; todo el contenido va cifrado y la clave rota al expulsar.
+- **Mesas de debate** con fotos (10 MB), documentos (25 MB) y vídeos cortos (40 MB) en trozos cifrados de 256 KB.
+- **Votaciones**: en cada una se elige voto **secreto** (firmas de anillo enlazables LSAG sobre P-256: prueban
+  que el votante está en el censo sin revelar quién es e impiden votar dos veces) o **nominal**; opciones
+  múltiples, duración y rango mínimo.
+- **Contabilidad**: movimientos y facturas cifrados con una **clave de finanzas** que solo reciben quienes
+  tienen permiso de ver las cuentas (se rota cuando alguien lo pierde). Escáner de documentos, OCR en el
+  dispositivo y detección automática de importe, IVA, fecha, NIF, nº de factura y emisor. Anulaciones
+  auditables y exportación CSV.
+- **Red sin servidores**:
+  - Wi-Fi local: descubrimiento automático.
+  - Internet: puntos de encuentro secretos en la DHT pública de BitTorrent (por organización, rotan cada día,
+    y por invitación), apertura de puerto UPnP, IPv6 directo y reenvío de trozos a través de nodos intermedios.
+  - Invitaciones por QR o código `polis1:…`.
+- **Segundo plano**: servicio de sincronización con avisos de novedades; si Android lo limita, la app pide activarlo.
 
-## Próximas fases
+## Límites conocidos
 
-1. Red por internet sin servidores: DHT pública de BitTorrent para encontrarse,
-   *hole punching*, retransmisión por otros miembros y Tor como último recurso;
-   Bluetooth/Wi-Fi Direct sin internet; sincronización en segundo plano.
-2. Votaciones (nominal o secreta verificable, configurable).
-3. Contabilidad y tickets (incidencias/tareas y justificantes de gasto).
-4. Lectura de invitaciones por QR, copia de seguridad de la identidad, iOS.
+- Si **ningún** miembro es accesible desde internet (todos en datos móviles con CGNAT y sin UPnP/IPv6),
+  no pueden conectarse entre sí. La siguiente fase añadirá Tor (servicios onion) como último recurso.
+- El voto secreto oculta quién vota a nivel criptográfico; a nivel de red, quien observe el tráfico podría
+  correlacionar tiempos (también lo resolverá Tor).
 
 ## Estructura
 
