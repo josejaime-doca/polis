@@ -21,18 +21,19 @@ trozos de archivos cifrados, al estilo torrent.
   dispositivo y detección automática de importe, IVA, fecha, NIF, nº de factura y emisor. Anulaciones
   auditables y exportación CSV.
 - **Red sin servidores**:
+  - **Tor activado por defecto**: cada dispositivo publica su propio servicio `.onion` estable; las conexiones
+    por internet van solo a direcciones `.onion`, la IP nunca se revela y funciona tras CGNAT/datos móviles.
+    En modo Tor no se usan la DHT ni UPnP.
   - Wi-Fi local: descubrimiento automático.
-  - Internet: puntos de encuentro secretos en la DHT pública de BitTorrent (por organización, rotan cada día,
+  - Sin Tor (opcional): puntos de encuentro secretos en la DHT pública de BitTorrent (por organización, rotan cada día,
     y por invitación), apertura de puerto UPnP, IPv6 directo y reenvío de trozos a través de nodos intermedios.
   - Invitaciones por QR o código `polis1:…`.
 - **Segundo plano**: servicio de sincronización con avisos de novedades; si Android lo limita, la app pide activarlo.
 
 ## Límites conocidos
 
-- Si **ningún** miembro es accesible desde internet (todos en datos móviles con CGNAT y sin UPnP/IPv6),
-  no pueden conectarse entre sí. La siguiente fase añadirá Tor (servicios onion) como último recurso.
-- El voto secreto oculta quién vota a nivel criptográfico; a nivel de red, quien observe el tráfico podría
-  correlacionar tiempos (también lo resolverá Tor).
+- Por Tor, la primera conexión con un miembro puede tardar hasta un minuto y los archivos grandes van más lentos.
+- La app incluye Tor y OCR nativos solo para ARM (móviles reales), no para emuladores x86.
 
 ## Estructura
 

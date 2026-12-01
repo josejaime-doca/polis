@@ -11,4 +11,6 @@ Versión de pruebas de Polis. Firmada con una clave de pruebas: las siguientes v
 
 La pestaña *Red* muestra los nodos conectados. Si no se encuentran solos, añade a mano la dirección `ip:puerto` que aparece en *Mis direcciones* del otro móvil.
 
+**Novedades 0.3.0:** Tor activado por defecto. Cada móvil tiene su dirección .onion: los miembros se conectan entre sí aunque estén en datos móviles, sin revelar su IP. Se puede desactivar en la pestaña Red.
+
 **Novedades 0.2.0:** conexión por internet sin servidores (DHT pública + UPnP), segundo plano, votaciones secretas o nominales, contabilidad con escáner de facturas y autodetección de campos, invitaciones por QR, copia de seguridad, nuevo icono, tema blanco y color/logo por organización.
