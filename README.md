@@ -28,6 +28,8 @@ trozos de archivos cifrados, al estilo torrent.
   - Sin Tor (opcional): puntos de encuentro secretos en la DHT pública de BitTorrent (por organización, rotan cada día,
     y por invitación), apertura de puerto UPnP, IPv6 directo y reenvío de trozos a través de nodos intermedios.
   - Invitaciones por QR o código `polis1:…`.
+- **Bloqueo de la app** a elegir: huella/cara (con el bloqueo del móvil como alternativa) o PIN propio
+  (hash scrypt, esperas crecientes tras 5 fallos), rebloqueo configurable y ocultación en capturas y recientes.
 - **Segundo plano**: servicio de sincronización con avisos de novedades; si Android lo limita, la app pide activarlo.
 
 ## Límites conocidos
