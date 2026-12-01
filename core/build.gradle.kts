@@ -51,3 +51,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+kotlin.compilerOptions.freeCompilerArgs.add("-Xexpect-actual-classes")
+
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("passed", "failed", "skipped")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
