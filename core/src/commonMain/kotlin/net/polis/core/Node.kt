@@ -75,6 +75,8 @@ class PolisNode(
         private const val DAY_MS = 24L * 3600 * 1000
         /** Si quien convoca no cierra una votación, la administración la cierra pasado este margen. */
         private const val CLOSE_GRACE_MS = 3600_000L
+        /** Cajas por reparto: cada caja híbrida ocupa ~1,5 KB y una transacción admite 64 KB. */
+        private const val GRANT_BATCH = 25
 
         fun inviteTopic(token: String): ByteArray = Crypto.sha256("polis-invite|$token".utf8()).copyOf(20)
         fun orgTopic(orgBoxPriv: String, orgId: String, day: Long): ByteArray =
@@ -126,7 +128,10 @@ class PolisNode(
     fun start() {
         scope.launch(Dispatchers.Default) {
             mutex.withLock {
-                identity = storage.loadIdentity()?.let { decodeOrNull(Identity.serializer(), it) }
+                // Identidades anteriores reciben su par ML-KEM (poscuántico) y se vuelven a registrar.
+                identity = storage.loadIdentity()?.let { decodeOrNull(Identity.serializer(), it) }?.let { loaded ->
+                    loaded.withPq().also { if (it !== loaded) { identity = it; saveIdentity() } }
+                }
                 // También se valida lo guardado en disco: un archivo manipulado no entra en el estado.
                 for (w in storage.loadTxs()) Tx.parse(w)?.let { tangle.add(it) }
                 knownAddresses += storage.loadPeers()
@@ -243,7 +248,7 @@ class PolisNode(
         require(h !in state.value.registry.handles) { "@$h ya está en uso" }
         val id = Identity.create(h)
         mutex.withLock { identity = id; saveIdentity() }
-        publish(KeyPair(id.signPriv.unb64(), id.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(h, id.boxPub)))
+        publish(KeyPair(id.signPriv.unb64(), id.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(h, id.boxPub, id.kemPub)))
         startNetwork()
     }
 
@@ -268,7 +273,7 @@ class PolisNode(
             val key = Crypto.scrypt(password.utf8(), file.salt.unb64(), file.n, file.r, file.p, 32)
             SecretBox.open(key, file.box.unb64(), "polis-backup".utf8())
         } ?: error("Contraseña incorrecta")
-        val restored = decodeOrNull(Identity.serializer(), json.decodeToString()) ?: error("Copia de seguridad dañada")
+        val restored = decodeOrNull(Identity.serializer(), json.decodeToString())?.withPq() ?: error("Copia de seguridad dañada")
         mutex.withLock { identity = restored; saveIdentity() }
         recompute()
         startNetwork()
@@ -312,12 +317,14 @@ class PolisNode(
         require(n !in state.value.registry.orgNames) { "#$n ya existe" }
         val me = requireIdentity()
         val orgBox = Crypto.x25519KeyPair()
+        val orgKem = Crypto.mlkemKeyPair()
         val key0 = Crypto.randomBytes(32).b64()
         // El orgId se deriva del seudónimo fundador: nadie más puede registrar el mismo orgId.
         val pseudo = Crypto.ed25519KeyPair()
         val salt = Crypto.randomBytes(16).b64()
-        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), salt)
-        val keys = OrgKeys(orgBox.private.b64(), orgBox.public.b64(), mapOf(0 to listOf(key0)))
+        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), orgKem.public.b64(), salt)
+        val keys = OrgKeys(orgBox.private.b64(), orgBox.public.b64(), mapOf(0 to listOf(key0)),
+            orgKemPriv = orgKem.private.b64(), orgKemPub = orgKem.public.b64())
         mutex.withLock {
             identity = requireIdentity().let {
                 it.copy(
@@ -327,8 +334,8 @@ class PolisNode(
             }
             saveIdentity()
         }
-        publish(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(), CreateOrg(orgId, n, orgBox.public.b64(), salt, keyCommit(key0))))
-        publishGrant(orgId, 0, listOf(me.boxPub), keysOverride = keys)
+        publish(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(), CreateOrg(orgId, n, orgBox.public.b64(), orgKem.public.b64(), salt, keyCommit(key0))))
+        publishGrant(orgId, 0, listOf(me.boxPubs), keysOverride = keys)
         sendAction(orgId, OrgAction.Found(description.take(2000), roles, roles.maxBy { it.rank }.id), bootstrap = true)
         maintain()
     }
@@ -336,25 +343,26 @@ class PolisNode(
     /** Une a una organización a partir de un código de invitación: añade sus nodos y pide el ingreso. */
     suspend fun acceptInvite(code: String, note: String) {
         val invite = InviteCode.decode(code) ?: error("Código de invitación no válido")
-        require(invite.orgId.length == 32 && runCatching { invite.orgBoxPub.unb64().size }.getOrNull() == 32) { "Código de invitación no válido" }
+        require(invite.orgId.length == 32 && BoxPub.of(invite.orgBoxPub, invite.orgKemPub) != null) { "Código de invitación no válido" }
         val peers = invite.peers.take(10).filter { PeerAddress.parse(it) != null && allowed(it) }
         mutex.withLock {
             knownAddresses += peers
             storage.savePeers(knownAddresses.toList())
         }
         peers.mapNotNull { PeerAddress.parse(it) }.forEach { a -> scope.launch { dial(a) } }
-        requestJoin(invite.orgId, invite.name, invite.orgBoxPub, note, invite.token)
+        requestJoin(invite.orgId, invite.name, invite.orgBoxPub, invite.orgKemPub, note, invite.token)
     }
 
-    suspend fun requestJoin(orgId: String, name: String, orgBoxPub: String, note: String, token: String = "") {
+    suspend fun requestJoin(orgId: String, name: String, orgBoxPub: String, orgKemPub: String, note: String, token: String = "") {
         val me = requireIdentity()
         if (state.value.orgs[orgId]?.isMember(me.signPub) == true) error("Ya eres miembro de #$name")
-        // Si ya conocemos el registro de la organización, su clave pública manda sobre la del código.
-        val realBoxPub = state.value.registry.orgs[orgId]?.orgBoxPub ?: orgBoxPub
+        // Si ya conocemos el registro de la organización, sus claves públicas mandan sobre las del código.
+        val known = state.value.registry.orgs[orgId]
+        val orgPub = BoxPub.of(known?.orgBoxPub ?: orgBoxPub, known?.orgKemPub ?: orgKemPub) ?: error("Claves de la organización no válidas")
         val p = pseudonym(orgId)
-        val inner = JoinInner(me.signPub, me.boxPub, me.handle, p.public.b64(), note.take(500))
+        val inner = JoinInner(me.signPub, me.boxPub, me.kemPub, me.handle, p.public.b64(), note.take(500))
         val signed = inner.copy(sig = me.sign(inner.signingBytes(orgId)))
-        val sealed = SealedBox.seal(realBoxPub.unb64(), encodeJson(JoinInner.serializer(), signed).utf8())
+        val sealed = SealedBox.seal(orgPub, encodeJson(JoinInner.serializer(), signed).utf8())
         mutex.withLock {
             identity = requireIdentity().let {
                 it.copy(
@@ -375,8 +383,9 @@ class PolisNode(
 
     suspend fun approveJoin(orgId: String, join: JoinView, roleId: String) {
         val org = orgOrFail(orgId)
-        sendAction(orgId, OrgAction.AddMember(join.identity, join.boxPub, roleId))
-        publishGrant(orgId, org.currentEpoch, listOf(join.boxPub))
+        val pub = BoxPub.of(join.boxPub, join.kemPub) ?: error("La solicitud no trae claves válidas")
+        sendAction(orgId, OrgAction.AddMember(join.identity, join.boxPub, roleId, join.kemPub))
+        publishGrant(orgId, org.currentEpoch, listOf(pub))
         maintain()
     }
 
@@ -417,7 +426,7 @@ class PolisNode(
         sendAction(orgId, OrgAction.NewEpoch(newEpoch, keyCommit(newKey)))
         updateKeys(orgId) { it.copy(keys = OrgKeys.mergeMaps(it.keys, mapOf(newEpoch to listOf(newKey)))) }
         recompute()
-        publishGrant(orgId, newEpoch, org.members.values.map { it.boxPub }.filter { it.isNotBlank() })
+        publishGrant(orgId, newEpoch, org.members.values.mapNotNull { it.boxPubs })
         maintain()
     }
 
@@ -560,11 +569,12 @@ class PolisNode(
         require(text.length <= DirectMessages.MAX_TEXT) { "Mensaje demasiado largo" }
         require(files.size <= DirectMessages.MAX_FILES) { "Como máximo ${DirectMessages.MAX_FILES} archivos por mensaje" }
         require(peer !in me.blocked) { "Has bloqueado a esta persona" }
-        val peerBox = state.value.registry.users[peer]?.boxPub ?: error("Esa persona aún no está en la red que conoce tu móvil")
+        val user = state.value.registry.users[peer] ?: error("Esa persona aún no está en la red que conoce tu móvil")
+        val peerBox = BoxPub.of(user.boxPub, user.kemPub) ?: error("@${user.display} usa una versión antigua de Polis sin cifrado poscuántico")
         val encrypted = withContext(Dispatchers.Default) { files.map { Chunks.encrypt(it.name, it.mime, it.bytes) } }
         val inner = DmInner(me.signPub, peer, Crypto.randomBytes(12).hex(), text.trim(), encrypted.map { it.ref })
         val signed = encodeJson(DmInner.serializer(), inner.copy(sig = me.sign(inner.signingBytes()))).utf8()
-        val boxes = listOf(SealedBox.seal(peerBox.unb64(), signed), SealedBox.seal(me.boxPub.unb64(), signed)).map { it.b64() }.shuffled()
+        val boxes = listOf(SealedBox.seal(peerBox, signed), SealedBox.seal(me.boxPubs, signed)).map { it.b64() }.shuffled()
         val chunks = encrypted.flatMap { it.chunks }
         mutex.withLock {
             identity = requireIdentity().let { it.copy(contacts = it.contacts + peer, dmRead = it.dmRead + (peer to nowMillis())) }
@@ -611,7 +621,7 @@ class PolisNode(
         }
         if (!torOn) rendezvous?.let { r -> scope.launch { lookupNow(r, inviteTopic(token)) } }
         val peers = (selfAddresses() + state.value.knownAddresses).filter { allowed(it) }.distinct().take(10)
-        return InviteCode(orgId, org.name, org.orgBoxPub, peers, token).encode()
+        return InviteCode(orgId, org.name, org.orgBoxPub, org.orgKemPub, peers, token).encode()
     }
 
     // ------------------------------------------------------------------ red
@@ -872,9 +882,10 @@ class PolisNode(
             val my = me.signPub
             val now = nowMillis()
             // Si mi @usuario no está en el registro (datos de una versión anterior o copia restaurada), se vuelve a publicar.
-            if (my !in state.value.registry.users && attempt("user")) {
+            val registered = state.value.registry.users[my]
+            if ((registered == null || registered.kemPub != me.kemPub || registered.boxPub != me.boxPub) && attempt("user")) {
                 runCatching {
-                    publish(KeyPair(me.signPriv.unb64(), me.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(me.handle, me.boxPub)))
+                    publish(KeyPair(me.signPriv.unb64(), me.signPub.unb64()), TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser(me.handle, me.boxPub, me.kemPub)))
                 }
             }
             for (org in state.value.orgs.values) {
@@ -912,7 +923,7 @@ class PolisNode(
         }
         val missing = readers - granted
         if (missing.isNotEmpty() && attempt("fingrant:${org.orgId}:$epoch:${missing.sorted().joinToString()}")) {
-            publishGrant(org.orgId, epoch, missing.mapNotNull { org.members[it]?.boxPub?.takeIf { b -> b.isNotBlank() } }, GrantScope.FINANCE)
+            publishGrant(org.orgId, epoch, missing.mapNotNull { org.members[it]?.boxPubs }, GrantScope.FINANCE)
             sendAction(org.orgId, OrgAction.FinanceAccess(epoch, missing.toList(), keyCommit(key)))
         }
     }
@@ -923,7 +934,7 @@ class PolisNode(
         sendAction(org.orgId, OrgAction.FinanceAccess(epoch, readers.toList(), keyCommit(key)))
         updateKeys(org.orgId) { it.copy(financeKeys = OrgKeys.mergeMaps(it.financeKeys, mapOf(epoch to listOf(key)))) }
         recompute()
-        publishGrant(org.orgId, epoch, readers.mapNotNull { org.members[it]?.boxPub?.takeIf { b -> b.isNotBlank() } }, GrantScope.FINANCE)
+        publishGrant(org.orgId, epoch, readers.mapNotNull { org.members[it]?.boxPubs }, GrantScope.FINANCE)
     }
 
     // ------------------------------------------------------------------ publicación
@@ -951,19 +962,23 @@ class PolisNode(
         publish(p, TxKind.MSG, encodeJson(OrgMsg.serializer(), OrgMsg(orgId, epoch, ct.b64(), chunks.map { it.first })), chunks)
     }
 
-    private suspend fun publishGrant(orgId: String, epoch: Int, recipients: List<String>, scope: String = GrantScope.ORG, keysOverride: OrgKeys? = null) {
+    /** Reparte claves en cajas selladas híbridas, en lotes para no superar el tamaño de una transacción. */
+    private suspend fun publishGrant(orgId: String, epoch: Int, recipients: List<BoxPub>, scope: String = GrantScope.ORG, keysOverride: OrgKeys? = null) {
         if (recipients.isEmpty()) return
         val km = if (keysOverride != null) {
-            KeyMaterial(orgId, keysOverride.orgBoxPriv, keysOverride.orgBoxPub, keysOverride.keys, scope)
+            KeyMaterial(orgId, keysOverride.orgBoxPriv, keysOverride.orgBoxPub, keysOverride.keys, scope, keysOverride.orgKemPriv, keysOverride.orgKemPub)
         } else {
             val org = orgOrFail(orgId)
             // Solo se reparten claves comprobadas, nunca candidatas recibidas sin verificar.
             if (scope == GrantScope.FINANCE) KeyMaterial(orgId, "", "", org.validFinanceKeys, scope)
-            else KeyMaterial(orgId, org.validOrgBoxPriv, if (org.validOrgBoxPriv.isBlank()) "" else org.orgBoxPub, org.validKeys, scope)
+            else if (org.validOrgBoxPriv.isBlank()) KeyMaterial(orgId, "", "", org.validKeys, scope)
+            else KeyMaterial(orgId, org.validOrgBoxPriv, org.orgBoxPub, org.validKeys, scope, org.validOrgKemPriv, org.orgKemPub)
         }
         val material = encodeJson(KeyMaterial.serializer(), km).utf8()
-        val boxes = recipients.distinct().map { SealedBox.seal(it.unb64(), material).b64() }
-        publish(pseudonym(orgId), TxKind.GRANT, encodeJson(KeyGrant.serializer(), KeyGrant(orgId, epoch, boxes.shuffled(), scope)))
+        for (batch in recipients.distinctBy { it.x25519.b64() }.chunked(GRANT_BATCH)) {
+            val boxes = batch.map { SealedBox.seal(it, material).b64() }
+            publish(pseudonym(orgId), TxKind.GRANT, encodeJson(KeyGrant.serializer(), KeyGrant(orgId, epoch, boxes.shuffled(), scope)))
+        }
     }
 
     private suspend fun publish(signer: KeyPair, kind: String, body: String, chunks: List<Pair<String, ByteArray>> = emptyList()): Tx {

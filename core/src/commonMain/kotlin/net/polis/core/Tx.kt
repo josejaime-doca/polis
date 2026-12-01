@@ -3,7 +3,7 @@ package net.polis.core
 import kotlinx.serialization.Serializable
 
 /**
- * Transacción del tangle (protocolo v2). Cada una aprueba hasta [Tangle.MAX_PARENTS]
+ * Transacción del tangle (protocolo v3). Cada una aprueba hasta [Tangle.MAX_PARENTS]
  * transacciones anteriores, lleva una prueba de trabajo contra el spam y va firmada por su autor.
  *
  * La prueba de trabajo es sha256(cabecera || nonce) con la cabecera = hash de la transacción
@@ -29,7 +29,7 @@ data class Tx(
     private fun powHeader(): ByteArray = Crypto.sha256(PolisJson.encodeToString(serializer(), copy(nonce = 0, sig = "")).utf8())
 
     companion object {
-        const val VERSION = 2
+        const val VERSION = 3
         const val MAX_BODY = 64 * 1024
         const val MAX_FUTURE_MS = 10 * 60 * 1000L
 

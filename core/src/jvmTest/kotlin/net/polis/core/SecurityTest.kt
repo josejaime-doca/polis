@@ -23,8 +23,8 @@ class SecurityTest {
     }
 
     private class Founding(
-        val sim: Sim, val orgId: String, val key0: String, val orgBox: KeyPair,
-        val founder: KeyPair, val founderPseudo: KeyPair, val founderBox: KeyPair,
+        val sim: Sim, val orgId: String, val key0: String, val orgBox: KeyPair, val orgKem: KeyPair,
+        val founder: KeyPair, val founderPseudo: KeyPair, val founderBox: KeyPair, val founderKem: KeyPair,
     )
 
     private val editor = Role("editor", "Editor", 50, setOf(Perm.READ, Perm.POST, Perm.MANAGE_ROLES, Perm.VOTE))
@@ -41,19 +41,23 @@ class SecurityTest {
         val sim = Sim()
         val founder = Crypto.ed25519KeyPair()
         val founderBox = Crypto.x25519KeyPair()
-        sim.add(founder, TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser("fundadora", founderBox.public.b64())))
+        val founderKem = Crypto.mlkemKeyPair()
+        sim.add(founder, TxKind.USER, encodeJson(RegisterUser.serializer(), RegisterUser("fundadora", founderBox.public.b64(), founderKem.public.b64())))
         val pseudo = Crypto.ed25519KeyPair()
         val orgBox = Crypto.x25519KeyPair()
+        val orgKem = Crypto.mlkemKeyPair()
         val key0 = Crypto.randomBytes(32).b64()
         val salt = Crypto.randomBytes(16).b64()
-        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), salt)
-        sim.add(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(), CreateOrg(orgId, name, orgBox.public.b64(), salt, keyCommit(key0))))
-        val f = Founding(sim, orgId, key0, orgBox, founder, pseudo, founderBox)
+        val orgId = CreateOrg.deriveId(pseudo.public.b64(), orgBox.public.b64(), orgKem.public.b64(), salt)
+        sim.add(pseudo, TxKind.ORG, encodeJson(CreateOrg.serializer(),
+            CreateOrg(orgId, name, orgBox.public.b64(), orgKem.public.b64(), salt, keyCommit(key0))))
+        val f = Founding(sim, orgId, key0, orgBox, orgKem, founder, pseudo, founderBox, founderKem)
         msg(sim, f, founder, pseudo, OrgAction.Found("", listOf(boss, editor, member), "presi"))
         return f
     }
 
-    private fun keysOf(f: Founding) = OrgKeys(f.orgBox.private.b64(), f.orgBox.public.b64(), mapOf(0 to listOf(f.key0)))
+    private fun keysOf(f: Founding) = OrgKeys(f.orgBox.private.b64(), f.orgBox.public.b64(), mapOf(0 to listOf(f.key0)),
+        orgKemPriv = f.orgKem.private.b64(), orgKemPub = f.orgKem.public.b64())
 
     private fun view(f: Founding, keys: OrgKeys = keysOf(f)): OrgView? {
         val ordered = f.sim.ordered()
@@ -65,13 +69,14 @@ class SecurityTest {
         val f = found()
         val attacker = Crypto.ed25519KeyPair()
         val fakeBox = Crypto.x25519KeyPair()
+        val fakeKem = Crypto.mlkemKeyPair().public.b64()
         // Mismo orgId, fecha anterior y su propia clave: el registro lo rechaza (el id no se deriva de su clave).
         f.sim.add(attacker, TxKind.ORG, encodeJson(CreateOrg.serializer(),
-            CreateOrg(f.orgId, "partido", fakeBox.public.b64(), "x", keyCommit(Crypto.randomBytes(32).b64()))), time = 1, parents = emptyList())
+            CreateOrg(f.orgId, "partido", fakeBox.public.b64(), fakeKem, "x", keyCommit(Crypto.randomBytes(32).b64()))), time = 1, parents = emptyList())
         // Mismo nombre con otro id y fecha anterior: se acepta, pero no desplaza a la original.
         val salt = "s"
         f.sim.add(attacker, TxKind.ORG, encodeJson(CreateOrg.serializer(),
-            CreateOrg(CreateOrg.deriveId(attacker.public.b64(), fakeBox.public.b64(), salt), "partido", fakeBox.public.b64(), salt,
+            CreateOrg(CreateOrg.deriveId(attacker.public.b64(), fakeBox.public.b64(), fakeKem, salt), "partido", fakeBox.public.b64(), fakeKem, salt,
                 keyCommit(Crypto.randomBytes(32).b64()))), time = 2, parents = emptyList())
         val reg = StateBuilder.registry(f.sim.ordered())
         assertEquals(f.orgBox.public.b64(), reg.orgs[f.orgId]!!.orgBoxPub)
@@ -99,12 +104,15 @@ class SecurityTest {
         val f = found()
         val attacker = Crypto.ed25519KeyPair()
         val fakeBox = Crypto.x25519KeyPair()
+        val fakeKem = Crypto.mlkemKeyPair()
         val fakeKey = Crypto.randomBytes(32).b64()
-        // El atacante sella para la fundadora una "clave nueva" de epoch 7 y una clave de organización falsa.
-        val material = KeyMaterial(f.orgId, fakeBox.private.b64(), fakeBox.public.b64(), mapOf(7 to listOf(fakeKey)))
-        val box = SealedBox.seal(f.founderBox.public, encodeJson(KeyMaterial.serializer(), material).utf8()).b64()
+        // El atacante sella para la fundadora una "clave nueva" de epoch 7 y claves de organización falsas.
+        val material = KeyMaterial(f.orgId, fakeBox.private.b64(), fakeBox.public.b64(), mapOf(7 to listOf(fakeKey)),
+            orgKemPriv = fakeKem.private.b64(), orgKemPub = fakeKem.public.b64())
+        val box = SealedBox.seal(BoxPub(f.founderBox.public, f.founderKem.public), encodeJson(KeyMaterial.serializer(), material).utf8()).b64()
         f.sim.add(attacker, TxKind.GRANT, encodeJson(KeyGrant.serializer(), KeyGrant(f.orgId, 7, listOf(box))))
         val me = Identity("fundadora", f.founder.private.b64(), f.founder.public.b64(), f.founderBox.private.b64(), f.founderBox.public.b64(),
+            kemPriv = f.founderKem.private.b64(), kemPub = f.founderKem.public.b64(),
             orgKeys = mapOf(f.orgId to OrgKeys("", "", mapOf(0 to listOf(f.key0)))))
         val ordered = f.sim.ordered()
         val reg = StateBuilder.registry(ordered)
@@ -137,7 +145,7 @@ class SecurityTest {
         val f = found()
         val m = Crypto.ed25519KeyPair()
         val mPseudo = Crypto.ed25519KeyPair()
-        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "editor"))
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "editor", Crypto.mlkemKeyPair().public.b64()))
         // Un editor (rango 50) con permiso de definir cargos intenta:
         msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("tesorero", "Tesorero", 40, setOf(Perm.EDIT_ACCOUNTS))))   // dar un permiso que no tiene
         msg(f.sim, f, m, mPseudo, OrgAction.DefineRole(Role("presi", "Presidencia", 1, setOf(Perm.READ))))           // rebajar un cargo superior
@@ -157,7 +165,7 @@ class SecurityTest {
         val f = found()
         val m = Crypto.ed25519KeyPair()
         val mPseudo = Crypto.ed25519KeyPair()
-        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "miembro"))
+        msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.AddMember(m.public.b64(), Crypto.x25519KeyPair().public.b64(), "miembro", Crypto.mlkemKeyPair().public.b64()))
         val fk = Ring.keyPair().public.b64()
         msg(f.sim, f, f.founder, f.founderPseudo, OrgAction.VoteKey(fk))
         msg(f.sim, f, m, mPseudo, OrgAction.VoteKey(fk))

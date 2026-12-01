@@ -14,6 +14,13 @@ import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMExtractor
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMGenerator
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyGenerationParameters
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMKeyPairGenerator
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMParameters
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMPrivateKeyParameters
+import org.bouncycastle.pqc.crypto.mlkem.MLKEMPublicKeyParameters
 import java.security.SecureRandom
 
 actual fun nowMillis(): Long = System.currentTimeMillis()
@@ -95,4 +102,24 @@ actual object Crypto {
 
     actual fun scrypt(password: ByteArray, salt: ByteArray, n: Int, r: Int, p: Int, length: Int): ByteArray =
         SCrypt.generate(password, salt, n, r, p, length)
+
+    private val kemParams = MLKEMParameters.ml_kem_768
+
+    actual fun mlkemKeyPair(): KeyPair {
+        val gen = MLKEMKeyPairGenerator()
+        gen.init(MLKEMKeyGenerationParameters(rng, kemParams))
+        val kp = gen.generateKeyPair()
+        return KeyPair((kp.private as MLKEMPrivateKeyParameters).encoded, (kp.public as MLKEMPublicKeyParameters).encoded)
+    }
+
+    actual fun mlkemEncapsulate(publicKey: ByteArray): KemResult {
+        val enc = MLKEMGenerator(rng).generateEncapsulated(MLKEMPublicKeyParameters(kemParams, publicKey))
+        return KemResult(enc.encapsulation, enc.secret)
+    }
+
+    actual fun mlkemDecapsulate(privateKey: ByteArray, ciphertext: ByteArray): ByteArray? = try {
+        MLKEMExtractor(MLKEMPrivateKeyParameters(kemParams, privateKey)).extractSecret(ciphertext)
+    } catch (_: Exception) {
+        null
+    }
 }

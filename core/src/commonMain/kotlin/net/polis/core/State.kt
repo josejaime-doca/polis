@@ -2,9 +2,12 @@ package net.polis.core
 
 // ---------- Vistas calculadas a partir del tangle ----------
 
-data class UserView(val signPub: String, val handle: String, val boxPub: String, val display: String)
+data class UserView(val signPub: String, val handle: String, val boxPub: String, val display: String, val kemPub: String = "")
 
-data class OrgSummary(val orgId: String, val name: String, val orgBoxPub: String, val txId: String, val keyCommit: String, val display: String)
+data class OrgSummary(
+    val orgId: String, val name: String, val orgBoxPub: String, val orgKemPub: String,
+    val txId: String, val keyCommit: String, val display: String,
+)
 
 data class MemberView(
     val identity: String,
@@ -12,7 +15,10 @@ data class MemberView(
     val boxPub: String,
     val roleId: String,
     val admin: Boolean,
-)
+    val kemPub: String = "",
+) {
+    val boxPubs: BoxPub? get() = BoxPub.of(boxPub, kemPub)
+}
 
 data class PostView(
     val id: String,
@@ -34,7 +40,7 @@ data class DebateView(
     val posts: List<PostView>,
 )
 
-data class JoinView(val identity: String, val handle: String, val boxPub: String, val note: String, val time: Long)
+data class JoinView(val identity: String, val handle: String, val boxPub: String, val note: String, val time: Long, val kemPub: String = "")
 
 data class PollView(
     val id: String,
@@ -99,8 +105,10 @@ data class OrgView(
     /** Claves comprobadas contra sus compromisos (las únicas que se usan para cifrar). */
     val validKeys: Map<Int, List<String>> = emptyMap(),
     val validFinanceKeys: Map<Int, List<String>> = emptyMap(),
-    /** Clave privada de la organización comprobada contra su clave pública, o vacío. */
+    /** Claves privadas de la organización comprobadas contra sus públicas, o vacío. */
     val validOrgBoxPriv: String = "",
+    val validOrgKemPriv: String = "",
+    val orgKemPub: String = "",
     /** Trozos de archivos legítimos de esta organización (los únicos que se descargan y guardan). */
     val wantedChunks: Set<String> = emptySet(),
 ) {
@@ -154,19 +162,22 @@ object StateBuilder {
                 TxKind.USER -> {
                     val body = decodeOrNull(RegisterUser.serializer(), tx.body) ?: continue
                     val h = Names.normalizeHandle(body.handle)
-                    // Una identidad solo registra un @usuario (lo firma con su propia clave).
-                    if (!Names.isValidHandle(h) || tx.author in users) continue
+                    if (!Names.isValidHandle(h)) continue
                     if (runCatching { body.boxPub.unb64().size }.getOrNull() != 32) continue
-                    users[tx.author] = UserView(tx.author, h, body.boxPub, h)
-                    handles.getOrPut(h) { ArrayList() } += tx.author
+                    if (body.kemPub.isNotEmpty() && runCatching { body.kemPub.unb64().size }.getOrNull() != SealedBox.KEM_PUB) continue
+                    val existing = users[tx.author]
+                    // Una identidad solo tiene un @usuario (lo firma con su propia clave); puede renovar sus claves de cifrado.
+                    if (existing != null && existing.handle != h) continue
+                    users[tx.author] = UserView(tx.author, h, body.boxPub, h, body.kemPub.ifEmpty { existing?.kemPub.orEmpty() })
+                    if (existing == null) handles.getOrPut(h) { ArrayList() } += tx.author
                 }
                 TxKind.ORG -> {
                     val body = decodeOrNull(CreateOrg.serializer(), tx.body) ?: continue
                     val n = Names.normalizeOrg(body.name)
                     if (!Names.isValidOrg(n) || body.orgId in orgs) continue
-                    if (body.orgId != CreateOrg.deriveId(tx.author, body.orgBoxPub, body.salt)) continue
-                    if (runCatching { body.orgBoxPub.unb64().size }.getOrNull() != 32 || body.keyCommit.length != 64) continue
-                    orgs[body.orgId] = OrgSummary(body.orgId, n, body.orgBoxPub, id, body.keyCommit, n)
+                    if (body.orgId != CreateOrg.deriveId(tx.author, body.orgBoxPub, body.orgKemPub, body.salt)) continue
+                    if (BoxPub.of(body.orgBoxPub, body.orgKemPub) == null || body.keyCommit.length != 64) continue
+                    orgs[body.orgId] = OrgSummary(body.orgId, n, body.orgBoxPub, body.orgKemPub, id, body.keyCommit, n)
                     orgNames.getOrPut(n) { ArrayList() } += body.orgId
                 }
             }
@@ -183,7 +194,7 @@ object StateBuilder {
      */
     fun collectKeys(ordered: List<Pair<String, Tx>>, me: Identity, registry: Registry): Map<String, OrgKeys> {
         val result = HashMap<String, OrgKeys>(me.orgKeys)
-        val box = me.boxKeyPair
+        val box = me.boxKeys
         for ((_, tx) in ordered) {
             if (tx.kind != TxKind.GRANT) continue
             val g = decodeOrNull(KeyGrant.serializer(), tx.body) ?: continue
@@ -194,16 +205,21 @@ object StateBuilder {
             } ?: continue
             if (km.orgId != g.orgId || km.scope != g.scope) continue
             if (km.keys.size > 256 || km.keys.values.any { it.size > 4 }) continue
-            // La clave privada de la organización se comprueba ya contra la pública registrada.
-            val orgBoxPub = registry.orgs[g.orgId]?.orgBoxPub
-            val privOk = km.orgBoxPriv.isNotBlank() && orgBoxPub != null &&
-                runCatching { x25519PublicOf(km.orgBoxPriv.unb64()).b64() == orgBoxPub }.getOrDefault(false)
+            // Las claves privadas de la organización se comprueban ya contra las públicas registradas.
+            val summary = registry.orgs[g.orgId]
+            val privOk = summary != null && orgPrivsValid(km.orgBoxPriv, km.orgKemPriv, summary)
             val k = if (km.scope == GrantScope.FINANCE) OrgKeys("", "", emptyMap(), km.keys)
-            else OrgKeys(if (privOk) km.orgBoxPriv else "", if (privOk) km.orgBoxPub else "", km.keys)
+            else if (privOk) OrgKeys(km.orgBoxPriv, km.orgBoxPub, km.keys, orgKemPriv = km.orgKemPriv, orgKemPub = km.orgKemPub)
+            else OrgKeys("", "", km.keys)
             result[g.orgId] = result[g.orgId]?.merge(k) ?: k
         }
         return result
     }
+
+    fun orgPrivsValid(boxPriv: String, kemPriv: String, summary: OrgSummary): Boolean =
+        boxPriv.isNotBlank() && kemPriv.isNotBlank() &&
+            runCatching { x25519PublicOf(boxPriv.unb64()).b64() == summary.orgBoxPub }.getOrDefault(false) &&
+            runCatching { mlkemMatches(kemPriv.unb64(), summary.orgKemPub.unb64()) }.getOrDefault(false)
 
     private fun validChoices(choices: List<Int>, poll: PollView) =
         choices.isNotEmpty() && choices.size <= poll.maxChoices && choices.toSet().size == choices.size &&
@@ -255,9 +271,9 @@ object StateBuilder {
 
         val validKeys = accepted(keys?.keys, commits.org)
         val validFinance = accepted(keys?.financeKeys, commits.finance)
-        val validBoxPriv = keys?.orgBoxPriv?.takeIf { p ->
-            p.isNotBlank() && runCatching { x25519PublicOf(p.unb64()).b64() == summary.orgBoxPub }.getOrDefault(false)
-        } ?: ""
+        val privsOk = keys != null && orgPrivsValid(keys.orgBoxPriv, keys.orgKemPriv, summary)
+        val validBoxPriv = if (privsOk) keys!!.orgBoxPriv else ""
+        val validKemPriv = if (privsOk) keys!!.orgKemPriv else ""
         val epochKeys = validKeys.mapValues { (_, l) -> l.map { it.unb64() } }
         val financeKeys = validFinance.mapValues { (_, l) -> l.map { it.unb64() } }
 
@@ -282,7 +298,7 @@ object StateBuilder {
             orgId, summary.display, summary.orgBoxPub, description, founder, roles, members,
             debates.values.toList(), joins.values.toList(), validKeys.keys.maxOrNull() ?: 0,
             color, logo, polls.values.toList(), ledger.values.toList(), voteKeys,
-            financeAccess.mapValues { it.value.toSet() }, validKeys, validFinance, validBoxPriv, wanted,
+            financeAccess.mapValues { it.value.toSet() }, validKeys, validFinance, validBoxPriv, validKemPriv, summary.orgKemPub, wanted,
         )
 
         fun openOrgMsg(tx: Tx): Pair<OrgMsg, ByteArray>? {
@@ -299,17 +315,17 @@ object StateBuilder {
                     if (validBoxPriv.isBlank()) continue
                     val jr = decodeOrNull(JoinRequest.serializer(), tx.body) ?: continue
                     if (jr.orgId != orgId) continue
-                    val orgBox = KeyPair(validBoxPriv.unb64(), summary.orgBoxPub.unb64())
+                    val orgBox = BoxKeys(KeyPair(validBoxPriv.unb64(), summary.orgBoxPub.unb64()), validKemPriv.unb64(), summary.orgKemPub.unb64())
                     val raw = runCatching { SealedBox.open(orgBox, jr.sealed.unb64()) }.getOrNull() ?: continue
                     val inner = decodeOrNull(JoinInner.serializer(), raw.decodeToString()) ?: continue
                     if (inner.pseudonym != tx.author || inner.note.length > 500) continue
-                    if (runCatching { inner.boxPub.unb64().size }.getOrNull() != 32) continue
+                    if (BoxPub.of(inner.boxPub, inner.kemPub) == null) continue
                     val ok = runCatching {
                         Crypto.ed25519Verify(inner.identity.unb64(), inner.signingBytes(orgId), inner.sig.unb64())
                     }.getOrDefault(false)
                     if (!ok || inner.identity in members) continue
                     if (joins.size >= 200 && inner.identity !in joins) continue
-                    joins[inner.identity] = JoinView(inner.identity, registry.handleOf(inner.identity), inner.boxPub, inner.note, tx.time)
+                    joins[inner.identity] = JoinView(inner.identity, registry.handleOf(inner.identity), inner.boxPub, inner.note, tx.time, inner.kemPub)
                 }
 
                 TxKind.BALLOT -> {
@@ -344,8 +360,8 @@ object StateBuilder {
                         founder = actor
                         description = action.description.take(2000)
                         foundRoles.forEach { roles[it.id] = it }
-                        val boxPub = registry.users[actor]?.boxPub ?: ""
-                        members[actor] = MemberView(actor, registry.handleOf(actor), boxPub, action.founderRole, admin = true)
+                        val user = registry.users[actor]
+                        members[actor] = MemberView(actor, registry.handleOf(actor), user?.boxPub.orEmpty(), action.founderRole, admin = true, kemPub = user?.kemPub.orEmpty())
                         bindings[tx.author] = actor
                         continue
                     }
@@ -362,8 +378,8 @@ object StateBuilder {
                             if (!cur.can(actor, Perm.MANAGE_MEMBERS)) continue
                             if (!isAdmin && role.rank >= myRank) continue
                             if (action.member in members) continue
-                            if (runCatching { action.boxPub.unb64().size }.getOrNull() != 32) continue
-                            members[action.member] = MemberView(action.member, registry.handleOf(action.member), action.boxPub, role.id, false)
+                            if (BoxPub.of(action.boxPub, action.kemPub) == null) continue
+                            members[action.member] = MemberView(action.member, registry.handleOf(action.member), action.boxPub, role.id, false, action.kemPub)
                             joins.remove(action.member)
                         }
                         is OrgAction.SetRole -> {
@@ -535,7 +551,7 @@ object DirectMessages {
 
     /** Abre los mensajes directos dirigidos a mí o enviados por mí, comprobando la firma del remitente. */
     fun conversations(ordered: List<Pair<String, Tx>>, me: Identity, registry: Registry, orgs: Collection<OrgView>): List<ConversationView> {
-        val box = me.boxKeyPair
+        val box = me.boxKeys
         val byPeer = LinkedHashMap<String, LinkedHashMap<String, DmView>>()
         for ((_, tx) in ordered) {
             if (tx.kind != TxKind.DM) continue

@@ -102,7 +102,7 @@ data class DmInner(
 
 /** Registro público de un @usuario. Autor: clave de identidad. */
 @Serializable
-data class RegisterUser(val handle: String, val boxPub: String)
+data class RegisterUser(val handle: String, val boxPub: String, val kemPub: String = "")
 
 /**
  * Registro público de una #organización. Autor: seudónimo del fundador.
@@ -111,10 +111,17 @@ data class RegisterUser(val handle: String, val boxPub: String)
  * [keyCommit] es el hash de la clave del epoch 0: impide que alguien entregue claves falsas.
  */
 @Serializable
-data class CreateOrg(val orgId: String, val name: String, val orgBoxPub: String, val salt: String, val keyCommit: String) {
+data class CreateOrg(
+    val orgId: String,
+    val name: String,
+    val orgBoxPub: String,
+    val orgKemPub: String,
+    val salt: String,
+    val keyCommit: String,
+) {
     companion object {
-        fun deriveId(author: String, orgBoxPub: String, salt: String): String =
-            Crypto.sha256("polis-org|$author|$orgBoxPub|$salt".utf8()).copyOf(16).hex()
+        fun deriveId(author: String, orgBoxPub: String, orgKemPub: String, salt: String): String =
+            Crypto.sha256("polis-org|$author|$orgBoxPub|${Crypto.sha256(orgKemPub.utf8()).hex()}|$salt".utf8()).copyOf(16).hex()
     }
 }
 
@@ -139,6 +146,8 @@ data class KeyMaterial(
     val orgBoxPub: String,
     val keys: Map<Int, List<String>>,
     val scope: String = GrantScope.ORG,
+    val orgKemPriv: String = "",
+    val orgKemPub: String = "",
 )
 
 /** Solicitud de ingreso, sellada para la clave de la organización. */
@@ -149,12 +158,13 @@ data class JoinRequest(val orgId: String, val sealed: String)
 data class JoinInner(
     val identity: String,
     val boxPub: String,
+    val kemPub: String,
     val handle: String,
     val pseudonym: String,
     val note: String,
     val sig: String = "",
 ) {
-    fun signingBytes(orgId: String) = "polis-join|$orgId|$identity|$boxPub|$handle|$pseudonym|$note".utf8()
+    fun signingBytes(orgId: String) = "polis-join|$orgId|$identity|$boxPub|${Crypto.sha256(kemPub.utf8()).hex()}|$handle|$pseudonym|$note".utf8()
 }
 
 /** Mensaje interno de organización, cifrado con la clave del epoch indicado. */
@@ -175,7 +185,7 @@ sealed class OrgAction {
     data class Found(val description: String, val roles: List<Role>, val founderRole: String) : OrgAction()
 
     @Serializable @SerialName("add")
-    data class AddMember(val member: String, val boxPub: String, val roleId: String) : OrgAction()
+    data class AddMember(val member: String, val boxPub: String, val roleId: String, val kemPub: String = "") : OrgAction()
 
     @Serializable @SerialName("role")
     data class SetRole(val member: String, val roleId: String) : OrgAction()

@@ -9,14 +9,32 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CoreTest {
+    private fun boxKeys(): BoxKeys {
+        val x = Crypto.x25519KeyPair()
+        val k = Crypto.mlkemKeyPair()
+        return BoxKeys(x, k.private, k.public)
+    }
+
     @Test
-    fun sealedBoxRoundTrip() {
-        val kp = Crypto.x25519KeyPair()
-        val box = SealedBox.seal(kp.public, "hola".utf8())
-        assertEquals("hola", SealedBox.open(kp, box)!!.decodeToString())
-        assertNull(SealedBox.open(Crypto.x25519KeyPair(), box))
+    fun hybridSealedBoxRoundTrip() {
+        val me = boxKeys()
+        val box = SealedBox.seal(BoxPub(me.x25519.public, me.kemPub), "hola".utf8())
+        assertEquals("hola", SealedBox.open(me, box)!!.decodeToString())
+        assertNull(SealedBox.open(boxKeys(), box))
+        // Con la clave X25519 correcta pero sin la ML-KEM correcta no se abre: hace falta romper ambas.
+        val other = boxKeys()
+        assertNull(SealedBox.open(BoxKeys(me.x25519, other.kemPriv, other.kemPub), box))
         box[box.size - 1] = (box[box.size - 1].toInt() xor 1).toByte()
-        assertNull(SealedBox.open(kp, box))
+        assertNull(SealedBox.open(me, box))
+    }
+
+    @Test
+    fun mlkemMatchesOnlyItsOwnKey() {
+        val a = Crypto.mlkemKeyPair()
+        val b = Crypto.mlkemKeyPair()
+        assertTrue(mlkemMatches(a.private, a.public))
+        assertFalse(mlkemMatches(b.private, a.public))
+        assertEquals(1184, a.public.size)
     }
 
     @Test
@@ -69,7 +87,7 @@ class CoreTest {
 
     @Test
     fun inviteCodeRoundTrip() {
-        val code = InviteCode("ab".repeat(16), "partido", "pub", listOf("192.168.1.2:47470")).encode()
+        val code = InviteCode("ab".repeat(16), "partido", "pub", "kem", listOf("192.168.1.2:47470")).encode()
         assertEquals("partido", InviteCode.decode(code)!!.name)
         assertNotNull(PeerAddress.parse("[2001:db8::1]:47470"))
         assertEquals(47470, PeerAddress.parse("10.0.0.1:47470")!!.port)

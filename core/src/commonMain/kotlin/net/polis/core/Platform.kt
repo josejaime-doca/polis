@@ -28,7 +28,15 @@ expect object Crypto {
     fun aeadDecrypt(key: ByteArray, nonce: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray?
     /** Derivación de clave desde contraseña (copias de seguridad). */
     fun scrypt(password: ByteArray, salt: ByteArray, n: Int, r: Int, p: Int, length: Int): ByteArray
+
+    // ML-KEM-768 (FIPS 203): encapsulación de claves resistente a ordenadores cuánticos.
+    fun mlkemKeyPair(): KeyPair
+    fun mlkemEncapsulate(publicKey: ByteArray): KemResult
+    /** null si la clave o el texto cifrado no son válidos. */
+    fun mlkemDecapsulate(privateKey: ByteArray, ciphertext: ByteArray): ByteArray?
 }
+
+class KemResult(val ciphertext: ByteArray, val secret: ByteArray)
 
 @kotlinx.serialization.Serializable
 data class RingSignature(val c0: String, val s: List<String>, val keyImage: String)

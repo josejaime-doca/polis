@@ -119,18 +119,20 @@ sealed class Wire {
     }
 }
 
+/** Saludo: clave efímera X25519 y, para el ML-KEM, la clave pública (quien inicia) o el cifrado (quien responde). */
 @Serializable
-internal data class Hello(val v: Int, val eph: String, val rnd: String)
+internal data class Hello(val v: Int, val eph: String, val kem: String, val rnd: String)
 
 @Serializable
 internal data class Auth(val sign: String, val sig: String)
 
 /**
- * Canal cifrado y autenticado entre dos nodos (protocolo v2).
+ * Canal cifrado y autenticado entre dos nodos (protocolo v3, híbrido poscuántico).
  *
- * 1. Cada lado envía solo una clave efímera X25519 (nada que identifique a la persona).
- * 2. Con el secreto compartido y el hash de la transcripción se derivan dos claves (una por
- *    sentido) con HKDF.
+ * 1. Cada lado envía solo claves efímeras (nada que identifique a la persona): X25519 y
+ *    ML-KEM-768 (quien inicia envía la clave pública; quien responde, el secreto encapsulado).
+ * 2. Con los dos secretos y el hash de la transcripción se derivan dos claves (una por
+ *    sentido) con HKDF: para descifrar el tráfico grabado habría que romper ambos.
  * 3. Ya dentro del canal cifrado, cada lado envía su clave de identidad y una firma Ed25519
  *    de la transcripción: quien observa la red no ve quién se conecta con quién.
  * 4. Las tramas usan ChaCha20-Poly1305 con contador como nonce: no se pueden reordenar,
@@ -162,8 +164,8 @@ class SecureChannel private constructor(
     fun close() = conn.close()
 
     companion object {
-        const val PROTOCOL = 2
-        private val INFO = "polis-channel-v2".utf8()
+        const val PROTOCOL = 3
+        private val INFO = "polis-channel-v3-pq".utf8()
 
         private fun nonce(counter: Long): ByteArray {
             val n = ByteArray(12)
@@ -173,12 +175,38 @@ class SecureChannel private constructor(
 
         suspend fun handshake(conn: Connection, me: Identity, initiator: Boolean): SecureChannel {
             val eph = Crypto.x25519KeyPair()
-            val myHello = encodeJson(Hello.serializer(), Hello(PROTOCOL, eph.public.b64(), Crypto.randomBytes(16).b64())).utf8()
-            conn.send(myHello)
-            val theirHelloBytes = conn.receive() ?: throw SecurityException("Conexión cerrada")
-            if (theirHelloBytes.size > 512) throw SecurityException("Saludo demasiado largo")
-            val theirHello = decodeOrNull(Hello.serializer(), theirHelloBytes.decodeToString()) ?: throw SecurityException("Saludo no válido")
-            if (theirHello.v != PROTOCOL) throw SecurityException("Versión de protocolo incompatible")
+            fun hello(kem: ByteArray) = encodeJson(Hello.serializer(), Hello(PROTOCOL, eph.public.b64(), kem.b64(), Crypto.randomBytes(16).b64())).utf8()
+            suspend fun receiveHello(): Pair<ByteArray, Hello> {
+                val bytes = conn.receive() ?: throw SecurityException("Conexión cerrada")
+                if (bytes.size > 4096) throw SecurityException("Saludo demasiado largo")
+                val h = decodeOrNull(Hello.serializer(), bytes.decodeToString()) ?: throw SecurityException("Saludo no válido")
+                if (h.v != PROTOCOL) throw SecurityException("Versión de protocolo incompatible")
+                return bytes to h
+            }
+
+            // Intercambio híbrido: X25519 + ML-KEM-768. Quien inicia envía una clave ML-KEM efímera;
+            // quien responde encapsula un secreto para ella. Se combinan ambos secretos.
+            val myHello: ByteArray
+            val theirHelloBytes: ByteArray
+            val theirHello: Hello
+            val kemSecret: ByteArray
+            if (initiator) {
+                val kem = Crypto.mlkemKeyPair()
+                myHello = hello(kem.public)
+                conn.send(myHello)
+                val (b, h) = receiveHello()
+                theirHelloBytes = b; theirHello = h
+                kemSecret = runCatching { Crypto.mlkemDecapsulate(kem.private, h.kem.unb64()) }.getOrNull()
+                    ?: throw SecurityException("Intercambio poscuántico fallido")
+            } else {
+                val (b, h) = receiveHello()
+                theirHelloBytes = b; theirHello = h
+                val enc = runCatching { Crypto.mlkemEncapsulate(h.kem.unb64()) }.getOrNull()
+                    ?: throw SecurityException("Clave poscuántica inválida")
+                kemSecret = enc.secret
+                myHello = hello(enc.ciphertext)
+                conn.send(myHello)
+            }
             val theirEph = runCatching { theirHello.eph.unb64() }.getOrNull()
             if (theirEph == null || theirEph.size != 32) throw SecurityException("Clave efímera inválida")
 
@@ -186,7 +214,7 @@ class SecureChannel private constructor(
             val th = Crypto.sha256(transcript)
             val shared = Crypto.x25519(eph.private, theirEph)
             if (shared.all { it == 0.toByte() }) throw SecurityException("Clave efímera débil")
-            val okm = Crypto.hkdf(shared, th, INFO, 64)
+            val okm = Crypto.hkdf(shared + kemSecret, th, INFO, 64)
             val k1 = okm.copyOfRange(0, 32)
             val k2 = okm.copyOfRange(32, 64)
             val sendKey = if (initiator) k1 else k2
@@ -218,6 +246,7 @@ data class InviteCode(
     val orgId: String,
     val name: String,
     val orgBoxPub: String,
+    val orgKemPub: String,
     val peers: List<String>,
     /** Secreto de la invitación: punto de encuentro en la DHT entre quien invita y quien entra. */
     val token: String = "",

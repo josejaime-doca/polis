@@ -11,10 +11,15 @@ data class OrgKeys(
     val keys: Map<Int, List<String>> = emptyMap(),
     /** epoch -> claves de finanzas (solo si se tiene acceso a la contabilidad). */
     val financeKeys: Map<Int, List<String>> = emptyMap(),
+    /** Par ML-KEM de la organización (para solicitudes de ingreso poscuánticas). */
+    val orgKemPriv: String = "",
+    val orgKemPub: String = "",
 ) {
     fun merge(other: OrgKeys): OrgKeys = copy(
         orgBoxPriv = orgBoxPriv.ifBlank { other.orgBoxPriv },
         orgBoxPub = orgBoxPub.ifBlank { other.orgBoxPub },
+        orgKemPriv = orgKemPriv.ifBlank { other.orgKemPriv },
+        orgKemPub = orgKemPub.ifBlank { other.orgKemPub },
         keys = mergeMaps(keys, other.keys),
         financeKeys = mergeMaps(financeKeys, other.financeKeys),
     )
@@ -43,6 +48,9 @@ data class Identity(
     val signPub: String,
     val boxPriv: String,
     val boxPub: String,
+    /** Par ML-KEM-768 (poscuántico). Vacío en identidades de versiones anteriores: se genera al cargar. */
+    val kemPriv: String = "",
+    val kemPub: String = "",
     /** orgId -> claves del seudónimo (priv, pub). */
     val pseudonyms: Map<String, Pair<String, String>> = emptyMap(),
     val orgKeys: Map<String, OrgKeys> = emptyMap(),
@@ -62,6 +70,15 @@ data class Identity(
     val dmRead: Map<String, Long> = emptyMap(),
 ) {
     val boxKeyPair: KeyPair get() = KeyPair(boxPriv.unb64(), boxPub.unb64())
+    val boxKeys: BoxKeys get() = BoxKeys(boxKeyPair, kemPriv.unb64(), kemPub.unb64())
+    val boxPubs: BoxPub get() = BoxPub(boxPub.unb64(), kemPub.unb64())
+
+    /** Añade el par ML-KEM si falta (identidades creadas antes de la versión poscuántica). */
+    fun withPq(): Identity {
+        if (kemPub.isNotBlank()) return this
+        val kem = Crypto.mlkemKeyPair()
+        return copy(kemPriv = kem.private.b64(), kemPub = kem.public.b64())
+    }
 
     fun sign(message: ByteArray): String = Crypto.ed25519Sign(signPriv.unb64(), message).b64()
 
@@ -82,10 +99,12 @@ data class Identity(
         fun create(handle: String): Identity {
             val sign = Crypto.ed25519KeyPair()
             val box = Crypto.x25519KeyPair()
+            val kem = Crypto.mlkemKeyPair()
             return Identity(
                 handle = Names.normalizeHandle(handle),
                 signPriv = sign.private.b64(), signPub = sign.public.b64(),
                 boxPriv = box.private.b64(), boxPub = box.public.b64(),
+                kemPriv = kem.private.b64(), kemPub = kem.public.b64(),
             )
         }
     }
