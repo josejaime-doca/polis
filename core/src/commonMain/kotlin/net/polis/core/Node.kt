@@ -3,6 +3,7 @@ package net.polis.core
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -245,11 +246,12 @@ class PolisNode(
         val a = PeerAddress.parse(address) ?: error("Dirección no válida. Formato: ip:puerto")
         mutex.withLock { knownAddresses += a.toString(); storage.savePeers(knownAddresses.toList()) }
         refreshPeers()
-        dial(a)
+        scope.launch { dial(a) }
     }
 
     private suspend fun isConnected(peerId: String) = channelsLock.withLock { peerId in channels }
 
+    /** Conecta y atiende la conexión hasta que se cierra: lanzar siempre en una corrutina aparte. */
     private suspend fun dial(address: PeerAddress) {
         val key = address.toString()
         val connectedHere = channelsLock.withLock {
@@ -290,9 +292,13 @@ class PolisNode(
         try {
             ch.send(Wire.Tips(mutex.withLock { tangle.tips() }))
             ch.send(Wire.Peers(mutex.withLock { knownAddresses.toList().take(50) }))
-            while (true) {
-                val msg = ch.receive() ?: break
-                onMessage(ch, msg)
+            // Cada mensaje se atiende en su propia corrutina para que el bucle de lectura
+            // nunca se bloquee enviando (evita interbloqueos con búferes TCP llenos).
+            coroutineScope {
+                while (true) {
+                    val msg = ch.receive() ?: break
+                    launch { runCatching { onMessage(ch, msg) } }
+                }
             }
         } catch (_: Throwable) {
         } finally {

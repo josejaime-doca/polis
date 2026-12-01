@@ -42,7 +42,7 @@ fun ByteArray.leadingZeroBits(): Int {
         val v = b.toInt() and 0xff
         if (v == 0) { bits += 8; continue }
         var mask = 0x80
-        while (mask and v == 0) { bits++; mask = mask ushr 1 }
+        while ((mask and v) == 0) { bits++; mask = mask ushr 1 }
         break
     }
     return bits

@@ -25,7 +25,9 @@ class NodeIntegrationTest {
     }
 
     @Test
-    fun fullFlowBetweenTwoNodes() = runBlocking {
+    fun fullFlowBetweenTwoNodes() = runBlocking { withTimeout(300_000) { fullFlow() } }
+
+    private suspend fun fullFlow() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val a = PolisNode(MemoryStorage(), TcpTransport(47571), null, scope)
         val b = PolisNode(MemoryStorage(), TcpTransport(47572), null, scope)
