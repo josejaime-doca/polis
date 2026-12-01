@@ -34,6 +34,8 @@ kotlin {
             implementation(libs.mlkit.text)
             implementation(libs.code.scanner)
             implementation(libs.zxing.core)
+            implementation(libs.tor.android)
+            implementation(libs.jtorctl)
         }
     }
 }

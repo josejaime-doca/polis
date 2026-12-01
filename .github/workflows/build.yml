@@ -19,6 +19,17 @@ jobs:
         run: ./gradlew --no-daemon :core:jvmTest --rerun
       - name: Compilar APK
         run: ./gradlew --no-daemon :composeApp:assembleDebug
+      - name: Inspeccionar API de Tor (temporal)
+        if: always()
+        run: |
+          set +e
+          AAR=$(find ~/.gradle/caches -name "tor-android-*.aar" | head -1)
+          JAR=$(find ~/.gradle/caches -name "jtorctl-*.jar" ! -name "*sources*" | head -1)
+          echo "AAR=$AAR JAR=$JAR"
+          mkdir -p /tmp/tor && cd /tmp/tor && unzip -o -q "$AAR" && unzip -l "$AAR" | grep -E "\.so|AndroidManifest" 
+          cat AndroidManifest.xml
+          javap -classpath classes.jar -public org.torproject.jni.TorService 'org.torproject.jni.TorService$LocalBinder'
+          javap -classpath "$JAR" -public net.freehaven.tor.control.TorControlConnection
       - name: Publicar resultados de tests
         if: always()
         uses: actions/upload-artifact@v4

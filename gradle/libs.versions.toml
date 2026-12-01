@@ -11,6 +11,8 @@ mlkitDocScanner = "16.0.0-beta1"
 mlkitText = "16.0.1"
 codeScanner = "16.1.0"
 zxing = "3.5.3"
+torAndroid = "0.4.8.17.2"
+jtorctl = "0.4.5.7"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -24,6 +26,8 @@ mlkit-text = { module = "com.google.mlkit:text-recognition", version.ref = "mlki
 code-scanner = { module = "com.google.android.gms:play-services-code-scanner", version.ref = "codeScanner" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 kotlinx-coroutines-play = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
+tor-android = { module = "info.guardianproject:tor-android", version.ref = "torAndroid" }
+jtorctl = { module = "info.guardianproject:jtorctl", version.ref = "jtorctl" }
 kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
 
 [plugins]
