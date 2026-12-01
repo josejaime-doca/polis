@@ -14,6 +14,7 @@
 | Saber qué ha votado alguien (voto secreto) | Firmas de anillo enlazables (LSAG, P-256) y autor de un solo uso por papeleta. |
 | Votar dos veces | La imagen de clave de cada votante es única por votación. |
 | Excluir papeletas al cerrar | El cierre fija la lista de papeletas contadas; cada votante comprueba que la suya está y la app avisa si no. |
+| Guardar hoy el tangle y descifrarlo en el futuro con un ordenador cuántico | Todo reparto de claves, mensaje directo, solicitud de ingreso y conexión entre nodos usa cifrado híbrido X25519 + ML-KEM-768 (FIPS 203): habría que romper ambos. El contenido usa ChaCha20-Poly1305 con claves de 256 bits, que ya resiste a ataques cuánticos. |
 | Leer o rastrear mensajes directos | Cada mensaje va en dos cajas selladas anónimas (destinatario y copia propia), firmado dentro por el remitente y publicado con una clave de un solo uso: desde fuera no se ve ni quién ni a quién. |
 | Spam de desconocidos | Los mensajes de quien no es contacto ni comparte organización llegan como solicitud; se puede bloquear. |
 | Ver la contabilidad sin permiso | Clave de finanzas aparte, solo para quien puede ver las cuentas; rota cuando alguien pierde el permiso. |
@@ -26,6 +27,10 @@
 | Extraer datos por USB | Las releases son compilaciones no depurables. |
 
 ## Límites conocidos
+
+- **Partes aún no poscuánticas** (no afectan a la confidencialidad de lo guardado):
+  - Las firmas (Ed25519) garantizan quién escribió cada cosa. Un ordenador cuántico futuro podría falsificar firmas nuevas; habrá que migrar a ML-DSA antes de que exista.
+  - El anonimato del **voto secreto** (firmas de anillo sobre P-256) sí podría romperse en el futuro con un ordenador cuántico: alguien que hubiera guardado las papeletas podría saber quién votó qué. Las firmas de anillo poscuánticas aún no están maduras.
 
 - **Sin secreto hacia delante** en mensajes y organizaciones: si alguien robase hoy tus claves privadas, podría leer lo que ya tenga guardado de antes (por eso las claves van protegidas con el Keystore y el bloqueo).
 

@@ -6,7 +6,9 @@ trozos de archivos cifrados, al estilo torrent.
 
 ## Funciones
 
-- **Identidad** `@usuario`: claves Ed25519/X25519 generadas en el móvil, guardadas con el Android Keystore.
+- **Cifrado poscuántico**: todos los repartos de claves, mensajes directos, solicitudes y conexiones usan
+  cifrado híbrido X25519 + ML-KEM-768, así que lo guardado en el tangle resiste a ordenadores cuánticos futuros.
+- **Identidad** `@usuario`: claves Ed25519/X25519/ML-KEM-768 generadas en el móvil, guardadas con el Android Keystore.
   Copia de seguridad cifrada con contraseña (scrypt + ChaCha20-Poly1305).
 - **Tangle**: transacciones firmadas que aprueban 1–2 anteriores, con prueba de trabajo anti-spam.
   Registro de `@usuarios` y `#organizaciones` (gana el primero en el grafo).

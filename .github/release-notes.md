@@ -11,6 +11,8 @@ Versión de pruebas de Polis. Firmada con una clave de pruebas: las siguientes v
 
 La pestaña *Red* muestra los nodos conectados. Si no se encuentran solos, añade a mano la dirección `ip:puerto` que aparece en *Mis direcciones* del otro móvil.
 
+**Novedades 0.7.0:** cifrado híbrido poscuántico (X25519 + ML-KEM-768) en mensajes, repartos de claves, solicitudes y conexiones. **Protocolo v3, incompatible con versiones anteriores**: actualiza todos los móviles y vuelve a crear las organizaciones de prueba. Tu identidad se conserva y recibe sus claves poscuánticas automáticamente.
+
 **Novedades 0.6.0:** mensajes directos cifrados entre personas, en la misma lista que las organizaciones (botón «Mensaje» o desde la lista de miembros). Corrige un fallo por el que la pantalla podía quedarse con datos antiguos.
 
 **Novedades 0.5.0 (revisión de seguridad):** protocolo v2 con correcciones de seguridad importantes (ver SECURITY.md). **No es compatible con versiones anteriores**: actualiza todos los móviles y vuelve a crear las organizaciones de prueba. Tu identidad se conserva.
