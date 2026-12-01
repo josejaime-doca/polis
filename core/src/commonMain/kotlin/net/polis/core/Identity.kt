@@ -9,14 +9,26 @@ data class OrgKeys(
     val orgBoxPub: String,
     /** epoch -> claves simétricas conocidas (b64). */
     val keys: Map<Int, List<String>> = emptyMap(),
+    /** epoch -> claves de finanzas (solo si se tiene acceso a la contabilidad). */
+    val financeKeys: Map<Int, List<String>> = emptyMap(),
 ) {
-    fun merge(other: OrgKeys): OrgKeys {
-        val merged = HashMap<Int, List<String>>(keys)
-        for ((e, ks) in other.keys) merged[e] = ((merged[e] ?: emptyList()) + ks).distinct()
-        return copy(keys = merged)
-    }
+    fun merge(other: OrgKeys): OrgKeys = copy(
+        orgBoxPriv = orgBoxPriv.ifBlank { other.orgBoxPriv },
+        orgBoxPub = orgBoxPub.ifBlank { other.orgBoxPub },
+        keys = mergeMaps(keys, other.keys),
+        financeKeys = mergeMaps(financeKeys, other.financeKeys),
+    )
 
     val currentEpoch: Int get() = keys.keys.maxOrNull() ?: 0
+    val financeEpoch: Int? get() = financeKeys.keys.maxOrNull()
+
+    companion object {
+        fun mergeMaps(a: Map<Int, List<String>>, b: Map<Int, List<String>>): Map<Int, List<String>> {
+            val merged = HashMap(a)
+            for ((e, ks) in b) merged[e] = ((merged[e] ?: emptyList()) + ks).distinct()
+            return merged
+        }
+    }
 }
 
 /**
@@ -36,6 +48,12 @@ data class Identity(
     val orgKeys: Map<String, OrgKeys> = emptyMap(),
     /** Organizaciones a las que se ha pedido entrar: orgId -> nombre. */
     val requested: Map<String, String> = emptyMap(),
+    /** orgId -> token de la invitación usada (punto de encuentro hasta ser admitido). */
+    val requestedTokens: Map<String, String> = emptyMap(),
+    /** orgId -> claves de voto P-256 (priv, pub). */
+    val voteKeys: Map<String, Pair<String, String>> = emptyMap(),
+    /** orgId -> invitación abierta (token, caducidad en ms). */
+    val invites: Map<String, Pair<String, Long>> = emptyMap(),
 ) {
     val boxKeyPair: KeyPair get() = KeyPair(boxPriv.unb64(), boxPub.unb64())
 

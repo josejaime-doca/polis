@@ -25,7 +25,7 @@ class NodeIntegrationTest {
     }
 
     @Test
-    fun fullFlowBetweenTwoNodes() = runBlocking { withTimeout(300_000) { fullFlow() } }
+    fun fullFlowBetweenTwoNodes() = runBlocking { withTimeout(600_000) { fullFlow() } }
 
     private suspend fun fullFlow() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -85,6 +85,56 @@ class NodeIntegrationTest {
             // C retransmite el tangle pero no puede leer nada de la organización.
             waitFor("C tiene el tangle") { c.state.value.txCount >= a.state.value.txCount - 1 }
             assertTrue(c.state.value.orgs.isEmpty())
+
+            // ---------- Votaciones ----------
+            waitFor("A conoce la clave de voto de B") { a.state.value.orgs[orgId]!!.voteKeys.containsKey(bId) }
+            val aId = a.state.value.me!!
+            val closes = nowMillis() + 3_600_000
+            a.createPoll(orgId, "¿Aprobamos el presupuesto?", "", listOf("Sí", "No", "Abstención"), 1, secret = true, closesAt = closes, minRank = 0)
+            waitFor("B ve la votación secreta") { b.state.value.orgs[orgId]!!.polls.any { it.secret } }
+            val secretPoll = b.state.value.orgs[orgId]!!.polls.single { it.secret }
+            assertEquals(2, secretPoll.eligible.size)
+            assertTrue(b.canVoteIn(orgId, secretPoll))
+            b.vote(orgId, secretPoll.id, listOf(0))
+            a.vote(orgId, secretPoll.id, listOf(1))
+            waitFor("A cuenta dos papeletas") { a.state.value.orgs[orgId]!!.polls.single { it.secret }.turnout == 2 }
+            val tallied = a.state.value.orgs[orgId]!!.polls.single { it.secret }
+            assertEquals(listOf(1, 1, 0), tallied.tallies)
+            assertTrue(a.hasVoted(orgId, tallied))
+            // Nadie sabe quién votó qué: las papeletas no llevan identidad.
+            assertTrue(tallied.votes.isEmpty())
+            waitFor("B ve el recuento") { b.state.value.orgs[orgId]!!.polls.single { it.secret }.turnout == 2 }
+            assertTrue(runCatching { b.vote(orgId, secretPoll.id, listOf(1)) }.isFailure)
+
+            a.createPoll(orgId, "Fecha del congreso", "", listOf("Marzo", "Abril", "Mayo"), 2, secret = false, closesAt = closes, minRank = 0)
+            waitFor("B ve la votación nominal") { b.state.value.orgs[orgId]!!.polls.any { !it.secret } }
+            val nominal = b.state.value.orgs[orgId]!!.polls.single { !it.secret }
+            b.vote(orgId, nominal.id, listOf(0, 2))
+            waitFor("A ve el voto nominal de B") { a.state.value.orgs[orgId]!!.polls.single { !it.secret }.votes[bId] == listOf(0, 2) }
+
+            // ---------- Contabilidad cifrada con clave propia ----------
+            waitFor("A tiene clave de finanzas") { a.state.value.orgs[orgId]!!.financeEpoch != null }
+            val invoice = Crypto.randomBytes(300_000)
+            a.addLedgerEntry(orgId, LedgerData(false, 14_15, date = "2026-11-28", category = "Material", concept = "Papelería"),
+                listOf(LocalFile("ticket.jpg", "image/jpeg", invoice)))
+            waitFor("B ve el movimiento (cifrado)") { b.state.value.orgs[orgId]!!.ledger.size == 1 }
+            assertEquals(null, b.state.value.orgs[orgId]!!.ledger.single().data, "Un militante no debe poder leer la contabilidad")
+            a.setRole(orgId, bId, "tesoreria")
+            waitFor("B, ya en Tesorería, lee el movimiento") { b.state.value.orgs[orgId]!!.ledger.single().data != null }
+            val entry = b.state.value.orgs[orgId]!!.ledger.single().data!!
+            assertEquals(1415L, entry.amountCents)
+            waitFor("B recibe la factura") { b.readFile(entry.files.single()) != null }
+            assertContentEquals(invoice, b.readFile(entry.files.single()))
+            a.setRole(orgId, bId, "militante")
+            waitFor("La clave de finanzas rota") { a.state.value.orgs[orgId]!!.financeEpoch == 1 }
+            a.addLedgerEntry(orgId, LedgerData(true, 50_00, date = "2026-11-29", category = "Cuotas", concept = "Cuota"), emptyList())
+            waitFor("B ve el segundo movimiento") { b.state.value.orgs[orgId]!!.ledger.size == 2 }
+            assertEquals(null, b.state.value.orgs[orgId]!!.ledger.last().data)
+            assertTrue(aId.isNotEmpty())
+
+            // ---------- Apariencia ----------
+            a.setAppearance(orgId, "#C62828", LocalFile("logo.png", "image/png", Crypto.randomBytes(5000)), keepLogo = false)
+            waitFor("B ve el color") { b.state.value.orgs[orgId]!!.color == "#C62828" && b.state.value.orgs[orgId]!!.logo != null }
 
             // Expulsión con rotación de clave.
             a.removeMember(orgId, bId)

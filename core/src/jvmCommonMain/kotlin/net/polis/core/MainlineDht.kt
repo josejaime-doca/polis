@@ -1,0 +1,203 @@
+package net.polis.core
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Cliente mínimo de la DHT Mainline de BitTorrent (BEP 5), en modo solo-lectura (BEP 43).
+ * Es una red pública con millones de nodos que no pertenece a nadie: Polis la usa solo
+ * como punto de encuentro para averiguar ip:puerto de otros nodos Polis. No se envía
+ * ningún contenido por ella.
+ */
+class MainlineDht(
+    private val bootstrap: List<Pair<String, Int>> = DEFAULT_BOOTSTRAP,
+) : Rendezvous {
+    companion object {
+        val DEFAULT_BOOTSTRAP = listOf(
+            "router.bittorrent.com" to 6881,
+            "dht.transmissionbt.com" to 6881,
+            "router.utorrent.com" to 6881,
+            "dht.libtorrent.org" to 25401,
+        )
+        private const val K = 8
+        private const val ALPHA = 6
+        private const val QUERY_TIMEOUT_MS = 2_500L
+        private const val MAX_ROUNDS = 10
+
+        fun decodeCompactPeers(values: List<*>): List<PeerAddress> = values.mapNotNull { v ->
+            val b = v as? ByteArray ?: return@mapNotNull null
+            if (b.size != 6) return@mapNotNull null
+            val ip = InetAddress.getByAddress(b.copyOfRange(0, 4)).hostAddress ?: return@mapNotNull null
+            val port = ((b[4].toInt() and 0xff) shl 8) or (b[5].toInt() and 0xff)
+            if (port == 0) null else PeerAddress(ip, port)
+        }
+
+        fun decodeCompactNodes(b: ByteArray): List<Pair<ByteArray, InetSocketAddress>> {
+            val out = ArrayList<Pair<ByteArray, InetSocketAddress>>()
+            var i = 0
+            while (i + 26 <= b.size) {
+                val id = b.copyOfRange(i, i + 20)
+                val ip = InetAddress.getByAddress(b.copyOfRange(i + 20, i + 24))
+                val port = ((b[i + 24].toInt() and 0xff) shl 8) or (b[i + 25].toInt() and 0xff)
+                if (port != 0) out += id to InetSocketAddress(ip, port)
+                i += 26
+            }
+            return out
+        }
+    }
+
+    private class Node(val id: ByteArray?, val addr: InetSocketAddress) {
+        var token: ByteArray? = null
+    }
+
+    private val nodeId = Crypto.randomBytes(20)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<Map<String, Any>>>()
+    private val startLock = Mutex()
+    private var socket: DatagramSocket? = null
+    private val observed = ConcurrentHashMap<String, Long>()
+    @Volatile private var lastGoodNodes: List<InetSocketAddress> = emptyList()
+
+    private suspend fun ensureStarted(): DatagramSocket = startLock.withLock {
+        socket?.takeIf { !it.isClosed }?.let { return it }
+        val s = withContext(Dispatchers.IO) { DatagramSocket(0) }
+        socket = s
+        scope.launch {
+            val buf = ByteArray(4096)
+            while (isActive && !s.isClosed) {
+                val p = DatagramPacket(buf, buf.size)
+                if (runCatching { s.receive(p) }.isFailure) break
+                val msg = Bencode.decode(p.data.copyOf(p.length)) as? Map<*, *> ?: continue
+                val t = (msg["t"] as? ByteArray)?.hex() ?: continue
+                (msg["ip"] as? ByteArray)?.takeIf { it.size == 6 }?.let { ip ->
+                    decodeCompactPeers(listOf(ip)).firstOrNull()?.let { observed[it.host] = nowMillis() }
+                }
+                @Suppress("UNCHECKED_CAST")
+                pending.remove(t)?.complete(msg as Map<String, Any>)
+            }
+        }
+        s
+    }
+
+    private suspend fun query(to: InetSocketAddress, q: String, args: Map<String, Any>): Map<String, Any>? {
+        val s = ensureStarted()
+        val tid = Crypto.randomBytes(4)
+        val deferred = CompletableDeferred<Map<String, Any>>()
+        pending[tid.hex()] = deferred
+        val msg = Bencode.encode(mapOf("t" to tid, "y" to "q", "q" to q, "a" to args + ("id" to nodeId), "ro" to 1))
+        return try {
+            withContext(Dispatchers.IO) { s.send(DatagramPacket(msg, msg.size, to)) }
+            val r = withTimeoutOrNull(QUERY_TIMEOUT_MS) { deferred.await() } ?: return null
+            if (r["y"]?.let { (it as? ByteArray)?.decodeToString() } != "r") return null
+            @Suppress("UNCHECKED_CAST")
+            r["r"] as? Map<String, Any>
+        } catch (_: Exception) {
+            null
+        } finally {
+            pending.remove(tid.hex())
+        }
+    }
+
+    private fun distance(a: ByteArray?, target: ByteArray): ByteArray =
+        if (a == null) ByteArray(20) { 0xff.toByte() } else ByteArray(20) { (a[it].toInt() xor target[it].toInt()).toByte() }
+
+    private val byteComparator = Comparator<ByteArray> { x, y ->
+        for (i in x.indices) {
+            val c = (x[i].toInt() and 0xff) - (y[i].toInt() and 0xff)
+            if (c != 0) return@Comparator c
+        }
+        0
+    }
+
+    private class Lookup(val peers: Set<PeerAddress>, val closest: List<Node>)
+
+    private suspend fun iterativeGetPeers(target: ByteArray): Lookup = withContext(Dispatchers.IO) {
+        val seeds = lastGoodNodes.ifEmpty {
+            bootstrap.flatMap { (h, p) ->
+                runCatching { InetAddress.getAllByName(h).filter { it.address.size == 4 }.map { InetSocketAddress(it, p) } }.getOrDefault(emptyList())
+            }
+        }
+        val candidates = LinkedHashMap<String, Node>()
+        seeds.forEach { candidates[it.toString()] = Node(null, it) }
+        val queried = HashSet<String>()
+        val responded = ArrayList<Node>()
+        val peers = LinkedHashSet<PeerAddress>()
+        repeat(MAX_ROUNDS) {
+            val batch = candidates.values
+                .filter { it.addr.toString() !in queried }
+                .sortedWith(compareBy(byteComparator) { distance(it.id, target) })
+                .take(ALPHA)
+            if (batch.isEmpty()) return@repeat
+            batch.forEach { queried += it.addr.toString() }
+            val results = batch.map { n -> async { n to query(n.addr, "get_peers", mapOf("info_hash" to target)) } }.awaitAll()
+            for ((n, r) in results) {
+                if (r == null) continue
+                val withId = Node(r["id"] as? ByteArray ?: n.id, n.addr).also { it.token = r["token"] as? ByteArray }
+                responded += withId
+                (r["values"] as? List<*>)?.let { peers += decodeCompactPeers(it) }
+                (r["nodes"] as? ByteArray)?.let { nodes ->
+                    for ((id, addr) in decodeCompactNodes(nodes)) {
+                        val key = addr.toString()
+                        if (key !in candidates && candidates.size < 500) candidates[key] = Node(id, addr)
+                    }
+                }
+            }
+            // Terminamos cuando los K más cercanos ya han respondido.
+            val closest = candidates.values.sortedWith(compareBy(byteComparator) { distance(it.id, target) }).take(K)
+            if (closest.all { it.addr.toString() in queried }) return@withContext finish(peers, responded, target)
+        }
+        finish(peers, responded, target)
+    }
+
+    private fun finish(peers: Set<PeerAddress>, responded: List<Node>, target: ByteArray): Lookup {
+        val closest = responded.filter { it.id != null }.sortedWith(compareBy(byteComparator) { distance(it.id, target) })
+        if (responded.isNotEmpty()) lastGoodNodes = responded.shuffled().take(16).map { it.addr }
+        return Lookup(peers, closest)
+    }
+
+    private val lastLookup = ConcurrentHashMap<String, Lookup>()
+
+    override suspend fun lookup(topic: ByteArray): List<PeerAddress> {
+        require(topic.size == 20)
+        val result = iterativeGetPeers(topic)
+        lastLookup[topic.hex()] = result
+        return result.peers.toList()
+    }
+
+    override suspend fun announce(topic: ByteArray, port: Int) {
+        val l = lastLookup[topic.hex()] ?: iterativeGetPeers(topic)
+        withContext(Dispatchers.IO) {
+            l.closest.filter { it.token != null }.take(K).map { n ->
+                async {
+                    query(n.addr, "announce_peer", mapOf("info_hash" to topic, "port" to port, "token" to n.token!!, "implied_port" to 0))
+                }
+            }.awaitAll()
+        }
+    }
+
+    override fun observedAddresses(): List<String> {
+        val cutoff = nowMillis() - 30 * 60_000
+        return observed.filterValues { it > cutoff }.keys.toList()
+    }
+
+    override fun stop() {
+        runCatching { socket?.close() }
+        scope.cancel()
+    }
+}

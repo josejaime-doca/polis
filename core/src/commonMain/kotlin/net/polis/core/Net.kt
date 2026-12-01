@@ -43,10 +43,28 @@ interface Transport {
     fun stop()
 }
 
-/** Descubrimiento de otros nodos (en la red local por ahora). */
+/** Descubrimiento de otros nodos en la red local. */
 interface Discovery {
     suspend fun run(selfId: String, port: Int, onPeer: (PeerAddress, String) -> Unit)
     fun stop()
+}
+
+/**
+ * Punto de encuentro por internet sin servidores propios (DHT pública de BitTorrent).
+ * Los temas son de 20 bytes y se derivan de secretos que solo conocen los miembros,
+ * de modo que nadie de fuera puede buscar a los miembros de una organización.
+ */
+interface Rendezvous {
+    suspend fun lookup(topic: ByteArray): List<PeerAddress>
+    suspend fun announce(topic: ByteArray, port: Int)
+    /** Direcciones públicas propias tal como las ven otros nodos de la DHT. */
+    fun observedAddresses(): List<String>
+    fun stop()
+}
+
+/** Apertura automática de puerto en el router (UPnP). Devuelve la dirección pública abierta. */
+interface PortMapper {
+    suspend fun map(port: Int): PeerAddress?
 }
 
 // ---------- Mensajes del protocolo de sincronización ----------
@@ -155,7 +173,14 @@ class SecurityException(message: String) : Exception(message)
 
 /** Código de invitación: polis1:<base64 de [InviteCode]>. */
 @Serializable
-data class InviteCode(val orgId: String, val name: String, val orgBoxPub: String, val peers: List<String>) {
+data class InviteCode(
+    val orgId: String,
+    val name: String,
+    val orgBoxPub: String,
+    val peers: List<String>,
+    /** Secreto de la invitación: punto de encuentro en la DHT entre quien invita y quien entra. */
+    val token: String = "",
+) {
     fun encode(): String = "polis1:" + PolisJson.encodeToString(serializer(), this).utf8().b64()
 
     companion object {

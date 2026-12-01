@@ -72,6 +72,8 @@ object TxKind {
     const val GRANT = "grant"
     const val JOIN = "join"
     const val MSG = "msg"
+    /** Papeleta de voto secreto: autor de un solo uso, contenido cifrado y firma de anillo. */
+    const val BALLOT = "ballot"
 }
 
 /** Registro público de un @usuario. Autor: clave de identidad. */
@@ -84,11 +86,23 @@ data class CreateOrg(val orgId: String, val name: String, val orgBoxPub: String)
 
 /** Reparto de claves: cajas selladas anónimas, una por destinatario. */
 @Serializable
-data class KeyGrant(val orgId: String, val epoch: Int, val boxes: List<String>)
+data class KeyGrant(val orgId: String, val epoch: Int, val boxes: List<String>, val scope: String = GrantScope.ORG)
 
-/** Contenido de cada caja de [KeyGrant]. */
+object GrantScope {
+    const val ORG = "org"
+    /** Clave de finanzas: solo para quien tiene permiso de ver la contabilidad. */
+    const val FINANCE = "fin"
+}
+
+/** Contenido de cada caja de [KeyGrant]. En las de finanzas, orgBoxPriv/orgBoxPub van vacíos. */
 @Serializable
-data class KeyMaterial(val orgId: String, val orgBoxPriv: String, val orgBoxPub: String, val keys: Map<Int, List<String>>)
+data class KeyMaterial(
+    val orgId: String,
+    val orgBoxPriv: String,
+    val orgBoxPub: String,
+    val keys: Map<Int, List<String>>,
+    val scope: String = GrantScope.ORG,
+)
 
 /** Solicitud de ingreso, sellada para la clave de la organización. */
 @Serializable
@@ -146,4 +160,73 @@ sealed class OrgAction {
 
     @Serializable @SerialName("post")
     data class Post(val debateId: String, val text: String, val files: List<FileRef> = emptyList()) : OrgAction()
+
+    /** Color (#RRGGBB) y logo de la organización. */
+    @Serializable @SerialName("look")
+    data class SetAppearance(val color: String, val logo: FileRef? = null) : OrgAction()
+
+    // ---- Votaciones ----
+
+    /** Clave pública de voto del miembro (P-256), necesaria para el voto secreto. */
+    @Serializable @SerialName("votekey")
+    data class VoteKey(val key: String) : OrgAction()
+
+    @Serializable @SerialName("poll")
+    data class CreatePoll(
+        val pollId: String,
+        val title: String,
+        val description: String,
+        val options: List<String>,
+        val maxChoices: Int,
+        val secret: Boolean,
+        val closesAt: Long,
+        val minRank: Int,
+        /** Solo voto secreto: claves de voto con derecho, fijadas al convocar. */
+        val eligible: List<String> = emptyList(),
+    ) : OrgAction()
+
+    /** Voto nominal (se puede cambiar hasta el cierre). */
+    @Serializable @SerialName("vote")
+    data class Vote(val pollId: String, val choices: List<Int>) : OrgAction()
+
+    @Serializable @SerialName("closepoll")
+    data class ClosePoll(val pollId: String) : OrgAction()
+
+    // ---- Contabilidad ----
+
+    /** Movimiento contable cifrado con la clave de finanzas del epoch indicado. */
+    @Serializable @SerialName("ledger")
+    data class Ledger(val entryId: String, val epoch: Int, val ct: String) : OrgAction()
+
+    @Serializable @SerialName("void")
+    data class VoidEntry(val entryId: String, val reason: String) : OrgAction()
+
+    /** Registro de a quién se ha entregado la clave de finanzas de un epoch. */
+    @Serializable @SerialName("finaccess")
+    data class FinanceAccess(val epoch: Int, val members: List<String>) : OrgAction()
+}
+
+/** Contenido descifrado de un movimiento contable. Importes en céntimos. */
+@Serializable
+data class LedgerData(
+    val income: Boolean,
+    val amountCents: Long,
+    val currency: String = "EUR",
+    val date: String,
+    val category: String,
+    val concept: String,
+    val counterparty: String = "",
+    val taxId: String = "",
+    val invoiceNumber: String = "",
+    val taxCents: Long = 0,
+    val files: List<FileRef> = emptyList(),
+)
+
+/** Papeleta secreta (cifrada con la clave de la organización dentro de un [OrgMsg]). */
+@Serializable
+data class SecretBallot(val pollId: String, val choices: List<Int>, val ring: RingSignature) {
+    companion object {
+        fun message(orgId: String, pollId: String, choices: List<Int>) = "polis-ballot|$orgId|$pollId|${choices.joinToString(",")}".utf8()
+        fun context(orgId: String, pollId: String) = "polis-poll|$orgId|$pollId".utf8()
+    }
 }
