@@ -28,6 +28,8 @@ class PolisApplication : Application() {
         private set
     lateinit var tor: TorManager
         private set
+    lateinit var lock: AppLock
+        private set
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onCreate() {
@@ -45,6 +47,7 @@ class PolisApplication : Application() {
         )
         node.start()
         tor.start()
+        lock = AppLock(this)
         background = BackgroundController(this)
         background.refresh()
         background.startIfWanted()

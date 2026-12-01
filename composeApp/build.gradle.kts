@@ -36,6 +36,8 @@ kotlin {
             implementation(libs.zxing.core)
             implementation(libs.tor.android)
             implementation(libs.jtorctl)
+            implementation(libs.androidx.biometric)
+            implementation(libs.androidx.fragment)
         }
     }
 }

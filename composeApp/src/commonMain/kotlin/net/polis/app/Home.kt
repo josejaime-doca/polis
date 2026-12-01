@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.HowToVote
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -144,15 +145,21 @@ fun MainScreen(ui: Ui, screen: Screen) {
                     icon = { Icon(Icons.Filled.Groups, null) }, label = { Text("Organizaciones") })
                 NavigationBarItem(selected = screen == Screen.Network, onClick = { ui.nav.root(Screen.Network) },
                     icon = { Icon(Icons.Filled.Hub, null) }, label = { Text("Red (${ui.st.peers.size})") })
+                NavigationBarItem(selected = screen == Screen.Security, onClick = { ui.nav.root(Screen.Security) },
+                    icon = { Icon(Icons.Filled.Shield, null) }, label = { Text("Seguridad") })
             }
         },
         snackbarHost = { SnackbarHost(ui.snackbar) },
     ) { pad ->
         Box(Modifier.padding(pad)) {
-            if (screen == Screen.Network) NetworkTab(ui) else OrgListTab(ui)
+            when (screen) {
+                Screen.Network -> NetworkTab(ui)
+                Screen.Security -> SecurityTab(ui)
+                else -> OrgListTab(ui)
+            }
         }
     }
-    BackgroundPrompt(ui)
+    if (!LockSuggestion(ui)) BackgroundPrompt(ui)
 }
 
 /** Si Android no deja sincronizar en segundo plano, lo dice una vez y ofrece activarlo. */
@@ -291,7 +298,6 @@ private fun JoinDialog(ui: Ui, onDismiss: () -> Unit) {
 @Composable
 private fun NetworkTab(ui: Ui) {
     var address by remember { mutableStateOf("") }
-    var backup by remember { mutableStateOf(false) }
     val st = ui.st
     val bg by ui.platform.backgroundStatus.collectAsState()
     val tor by ui.platform.torEnabled.collectAsState()
@@ -365,22 +371,15 @@ private fun NetworkTab(ui: Ui) {
                 Button(onClick = { ui.act { ui.node.addPeer(address) }; address = "" }, enabled = !ui.busy && address.isNotBlank()) { Text("Conectar") }
             }
         }
-        item { HorizontalDivider() }
-        item {
-            SectionTitle("Copia de seguridad")
-            Hint("Guarda tu identidad (claves incluidas) cifrada con una contraseña. Sin ella, si pierdes el móvil pierdes tu @usuario.")
-            OutlinedButton(onClick = { backup = true }) { Text("Exportar copia de seguridad") }
-        }
         if (st.knownAddresses.isNotEmpty()) {
             item { SectionTitle("Nodos conocidos (${st.knownAddresses.size})") }
             items(st.knownAddresses.take(30)) { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
         }
     }
-    if (backup) BackupDialog(ui) { backup = false }
 }
 
 @Composable
-private fun BackupDialog(ui: Ui, onDismiss: () -> Unit) {
+fun BackupDialog(ui: Ui, onDismiss: () -> Unit) {
     var p1 by remember { mutableStateOf("") }
     var p2 by remember { mutableStateOf("") }
     AlertDialog(

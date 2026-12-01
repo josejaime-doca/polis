@@ -17,7 +17,6 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -26,7 +25,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import android.view.WindowManager
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -52,7 +58,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : ComponentActivity(), PlatformActions {
+class MainActivity : FragmentActivity(), PlatformActions {
     private var pendingOpen: CompletableDeferred<Uri?>? = null
     private var pendingCreate: CompletableDeferred<Uri?>? = null
     private var pendingScan: CompletableDeferred<GmsDocumentScanningResult?>? = null
@@ -75,6 +81,13 @@ class MainActivity : ComponentActivity(), PlatformActions {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val node = app.node
+        // Oculta el contenido en capturas y en apps recientes si está activado.
+        lifecycleScope.launch {
+            app.lock.state.collectLatest { st ->
+                if (st.hideContent) window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
         setContent {
             val nav = remember { Navigator() }
             BackHandler(enabled = nav.canGoBack) { nav.back() }
@@ -85,25 +98,63 @@ class MainActivity : ComponentActivity(), PlatformActions {
     override fun onStart() {
         super.onStart()
         AppVisibility.visible = true
+        app.lock.onForeground()
     }
 
     override fun onResume() {
         super.onResume()
         app.background.refresh()
+        app.lock.refreshAvailability()
     }
 
     override fun onStop() {
         AppVisibility.visible = false
+        // Abrir el selector de archivos, el escáner o la huella no cuenta como salir de la app.
+        if (!isChangingConfigurations && !inSystemDialog) app.lock.onBackground()
         super.onStop()
     }
+
+    /** true mientras hay abierta una pantalla del sistema lanzada por nosotros. */
+    @Volatile private var inSystemDialog = false
+
+    private suspend fun <T> systemDialog(block: suspend () -> T): T {
+        inSystemDialog = true
+        try { return block() } finally { inSystemDialog = false }
+    }
+
+    // ---------------------------------------------------------------- bloqueo
+
+    override val lockState: StateFlow<LockState> get() = app.lock.state
+
+    override suspend fun biometricPrompt(title: String): Boolean = systemDialog {
+        val result = CompletableDeferred<Boolean>()
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) { result.complete(true) }
+            override fun onAuthenticationError(code: Int, msg: CharSequence) { result.complete(false) }
+        })
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle("Polis")
+            .setAllowedAuthenticators(app.lock.authenticators)
+            .build()
+        prompt.authenticate(info)
+        result.await()
+    }
+
+    override suspend fun unlockWithPin(pin: String): Boolean = app.lock.checkPin(pin)
+    override fun unlock() = app.lock.unlock()
+    override suspend fun setLockMode(mode: LockMode, pin: String?) = app.lock.setMode(mode, pin)
+    override fun setLockTimeout(seconds: Int) = app.lock.setTimeout(seconds)
+    override fun setHideContent(hide: Boolean) = app.lock.setHide(hide)
+    override fun markLockSuggested() = app.lock.markSuggested()
+    override fun lockNow() = app.lock.lockNow()
 
     // ---------------------------------------------------------------- archivos
 
     private suspend fun openDocument(types: List<String>): Uri? {
         val d = CompletableDeferred<Uri?>()
         pendingOpen = d
-        openLauncher.launch(types.toTypedArray())
-        return d.await()
+        return systemDialog { openLauncher.launch(types.toTypedArray()); d.await() }
     }
 
     private suspend fun readUri(uri: Uri, fallbackMime: String = "application/octet-stream"): LocalFile = withContext(Dispatchers.IO) {
@@ -131,8 +182,7 @@ class MainActivity : ComponentActivity(), PlatformActions {
         createMime = mime
         val d = CompletableDeferred<Uri?>()
         pendingCreate = d
-        createLauncher.launch(name)
-        val uri = d.await() ?: return false
+        val uri = systemDialog { createLauncher.launch(name); d.await() } ?: return false
         withContext(Dispatchers.IO) { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } }
         return true
     }
@@ -160,8 +210,7 @@ class MainActivity : ComponentActivity(), PlatformActions {
             .getOrElse { error("El escáner necesita los servicios de Google Play. Usa «Subir factura».") }
         val d = CompletableDeferred<GmsDocumentScanningResult?>()
         pendingScan = d
-        scanLauncher.launch(IntentSenderRequest.Builder(sender).build())
-        val result = d.await() ?: return null
+        val result = systemDialog { scanLauncher.launch(IntentSenderRequest.Builder(sender).build()); d.await() } ?: return null
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val pages = result.pages.orEmpty()
         // Una página: JPEG (se ve directamente). Varias: PDF.
@@ -217,7 +266,7 @@ class MainActivity : ComponentActivity(), PlatformActions {
 
     override suspend fun scanQr(): String? {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-        return runCatching { GmsBarcodeScanning.getClient(this, options).startScan().await()?.rawValue }
+        return runCatching { systemDialog { GmsBarcodeScanning.getClient(this, options).startScan().await()?.rawValue } }
             .getOrElse { e ->
                 if (e is kotlinx.coroutines.CancellationException) null
                 else error("No se pudo abrir el lector de QR (necesita los servicios de Google Play). Pega el código.")

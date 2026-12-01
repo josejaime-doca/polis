@@ -58,6 +58,29 @@ import net.polis.core.PolisNode
 
 enum class BackgroundStatus { ACTIVE, NEEDS_PERMISSION, OFF }
 
+/** Método de bloqueo al abrir la app. */
+enum class LockMode(val label: String) {
+    NONE("Sin bloqueo"),
+    BIOMETRIC("Huella o cara (o el bloqueo del móvil)"),
+    PIN("PIN propio de Polis"),
+}
+
+data class LockState(
+    val mode: LockMode = LockMode.NONE,
+    val locked: Boolean = false,
+    /** El móvil tiene huella/cara o bloqueo de pantalla configurado. */
+    val biometricAvailable: Boolean = false,
+    /** Segundos en segundo plano antes de volver a bloquear (0 = al salir). */
+    val timeoutSec: Int = 0,
+    /** Oculta el contenido en capturas de pantalla y en la lista de apps recientes. */
+    val hideContent: Boolean = true,
+    /** Tras varios PIN erróneos, momento (ms) hasta el que no se admiten más intentos. */
+    val blockedUntil: Long = 0,
+    val failedAttempts: Int = 0,
+    /** Ya se ha sugerido activar el bloqueo. */
+    val suggested: Boolean = false,
+)
+
 /** Funciones que dependen de la plataforma (Android hoy, iOS más adelante). */
 interface PlatformActions {
     suspend fun pickFile(mimeTypes: List<String>): LocalFile?
@@ -75,6 +98,17 @@ interface PlatformActions {
     fun decodeImage(bytes: ByteArray): ImageBitmap?
     fun formatTime(millis: Long): String
     fun today(): String
+    val lockState: StateFlow<LockState>
+    /** Muestra el diálogo del sistema (huella/cara/bloqueo del móvil). Devuelve true si se autentica. */
+    suspend fun biometricPrompt(title: String): Boolean
+    suspend fun unlockWithPin(pin: String): Boolean
+    fun unlock()
+    /** Guarda el método. Para PIN, [pin] es el nuevo PIN. */
+    suspend fun setLockMode(mode: LockMode, pin: String?)
+    fun setLockTimeout(seconds: Int)
+    fun setHideContent(hide: Boolean)
+    fun markLockSuggested()
+    fun lockNow()
     val torEnabled: StateFlow<Boolean>
     fun setTor(enabled: Boolean)
     val backgroundStatus: StateFlow<BackgroundStatus>
@@ -85,6 +119,7 @@ interface PlatformActions {
 sealed class Screen {
     data object Home : Screen()
     data object Network : Screen()
+    data object Security : Screen()
     data class Org(val orgId: String) : Screen()
     data class Debate(val orgId: String, val debateId: String) : Screen()
     data class Poll(val orgId: String, val pollId: String) : Screen()
@@ -173,12 +208,14 @@ fun PolisApp(node: PolisNode, platform: PlatformActions, nav: Navigator) {
             }
         }
         val ui = Ui(node, platform, nav, act, st, snackbar, busy)
+        val lock by platform.lockState.collectAsState()
         Surface(Modifier.fillMaxSize(), color = Color.White) {
             when {
                 !st.ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 st.identity == null -> OnboardingScreen(ui)
+                lock.locked && lock.mode != LockMode.NONE -> LockScreen(ui, lock)
                 else -> when (val s = nav.current) {
-                    Screen.Home, Screen.Network -> MainScreen(ui, s)
+                    Screen.Home, Screen.Network, Screen.Security -> MainScreen(ui, s)
                     is Screen.Org -> OrgScreen(ui, s.orgId)
                     is Screen.Debate -> DebateScreen(ui, s.orgId, s.debateId)
                     is Screen.Poll -> PollScreen(ui, s.orgId, s.pollId)
